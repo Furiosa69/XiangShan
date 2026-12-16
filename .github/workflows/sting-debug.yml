@@ -1,0 +1,245 @@
+name: STING Build Test and Debug
+
+run-name: STING - ${{ inputs.test_branch || 'kunminghu-v3' }} - ${{ inputs.xs_config || 'DefaultConfig' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      servers:
+        description: Comma-separated runner host labels (defaults to STING_SERVERS)
+        type: string
+      build_host:
+        description: Build host from servers (defaults to first)
+        type: string
+      diagnosis_host:
+        description: Diagnosis host from servers (defaults to build host)
+        type: string
+      test_branch:
+        description: DUT branch or commit
+        type: string
+        default: kunminghu-v3
+      xs_config:
+        description: Native Makefile CONFIG
+        type: string
+        default: DefaultConfig
+      backend:
+        description: Simulation backend (GSIM always runs one thread per EMU)
+        type: choice
+        options: [verilator, gsim]
+        default: verilator
+      threads:
+        description: Verilator EMU threads
+        type: number
+        default: 8
+      trace:
+        description: Compile FST support and replay failures before AI diagnosis
+        type: boolean
+        default: true
+      num:
+        description: Global case count across all hosts
+        type: number
+        default: 10
+      slots:
+        description: Concurrent simulations per host (0 for automatic)
+        type: number
+        default: 0
+      replay_slots:
+        description: Concurrent waveform replays on the diagnosis host (0 for automatic)
+        type: number
+        default: 0
+      selection:
+        description: Case selection
+        type: choice
+        options: [random, smallest]
+        default: random
+      selection_seed:
+        description: Reproducible selection seed
+        type: number
+        default: 1
+      stop_after_failures:
+        description: Stop new claims after N global non-PASS results; 0 disables
+        type: number
+        default: 5
+  workflow_call:
+    inputs:
+      servers:
+        description: Comma-separated runner host labels (defaults to STING_SERVERS)
+        type: string
+      build_host:
+        description: Build host from servers (defaults to first)
+        type: string
+      diagnosis_host:
+        description: Diagnosis host from servers (defaults to build host)
+        type: string
+      test_branch:
+        type: string
+        default: kunminghu-v3
+      xs_config:
+        type: string
+        default: DefaultConfig
+      backend:
+        type: string
+        default: verilator
+      threads:
+        type: number
+        default: 8
+      trace:
+        type: boolean
+        default: true
+      num:
+        type: number
+        default: 10
+      slots:
+        type: number
+        default: 0
+      replay_slots:
+        type: number
+        default: 0
+      selection:
+        type: string
+        default: random
+      selection_seed:
+        type: number
+        default: 1
+      stop_after_failures:
+        type: number
+        default: 5
+
+env:
+  STING_CI: '1'
+  STING_SERVERS: ${{ inputs.servers || vars.STING_SERVERS }}
+  STING_BUILD_HOST: ${{ inputs.build_host }}
+  STING_DIAGNOSIS_HOST: ${{ inputs.diagnosis_host }}
+  SUB2API_API_KEY: ''
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sting-debug-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  configure:
+    runs-on: ubuntu-latest
+    outputs:
+      build_labels: ${{ steps.config.outputs.build_labels }}
+      diagnosis_labels: ${{ steps.config.outputs.diagnosis_labels }}
+      matrix: ${{ steps.config.outputs.matrix }}
+      run_dir: ${{ steps.config.outputs.run_dir }}
+      nemu_repository: ${{ steps.config.outputs.nemu_repository }}
+      nemu_ref: ${{ steps.config.outputs.nemu_ref }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: config
+        run: python3 scripts/sting/debug.py ci configure
+
+  readiness:
+    needs: configure
+    runs-on: ${{ fromJSON(needs.configure.outputs.diagnosis_labels) }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check diagnosis account, shared corpus and AI prerequisites
+        env:
+          STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
+        run: python3 -u scripts/sting/debug.py ci readiness 2>&1 | python3 scripts/sting/debug.py ci log readiness
+
+  build:
+    needs: [configure, readiness]
+    runs-on: ${{ fromJSON(needs.configure.outputs.build_labels) }}
+    timeout-minutes: 7200
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.test_branch }}
+          path: sting-dut-checkout
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.configure.outputs.nemu_repository }}
+          ref: ${{ needs.configure.outputs.nemu_ref }}
+          path: sting-nemu-checkout
+          submodules: recursive
+          persist-credentials: false
+      - name: Build clean NEMU and EMU and seal identities
+        env:
+          STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
+          XS_CONFIG: ${{ inputs.xs_config }}
+          BACKEND: ${{ inputs.backend }}
+          EMU_THREADS: ${{ inputs.threads }}
+          TRACE: ${{ inputs.trace }}
+          STING_SLOTS: ${{ inputs.slots }}
+          STING_REPLAY_SLOTS: ${{ inputs.replay_slots }}
+          CASE_COUNT: ${{ inputs.num }}
+          SELECTION: ${{ inputs.selection }}
+          SELECTION_SEED: ${{ inputs.selection_seed }}
+          FAILURE_LIMIT: ${{ inputs.stop_after_failures }}
+        run: |
+          trace_args=()
+          if [[ "$TRACE" == true ]]; then trace_args+=(--trace); fi
+          python3 -u scripts/sting/debug.py ci build \
+            --root "$STING_RUN_DIR" --dut-checkout sting-dut-checkout --nemu-checkout sting-nemu-checkout \
+            --xs-config "$XS_CONFIG" --backend "$BACKEND" --threads "$EMU_THREADS" "${trace_args[@]}" \
+            --num "$CASE_COUNT" --slots "$STING_SLOTS" --replay-slots "$STING_REPLAY_SLOTS" \
+            --selection "$SELECTION" --selection-seed "$SELECTION_SEED" --stop-after-failures "$FAILURE_LIMIT" 2>&1 | python3 scripts/sting/debug.py ci log build
+
+  test:
+    needs: [configure, build]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.configure.outputs.matrix) }}
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 4200
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run shared queue on assigned host
+        env:
+          STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
+          STING_SERVER: ${{ matrix.server }}
+        run: python3 -u scripts/sting/debug.py ci worker --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker
+
+  diagnose:
+    needs: [configure, build, test]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ${{ fromJSON(needs.configure.outputs.diagnosis_labels) }}
+    timeout-minutes: 7200
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Replay failures and produce AI diagnosis
+        env:
+          STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
+        run: python3 -u scripts/sting/debug.py ci diagnose --root "$STING_RUN_DIR" 2>&1 | python3 scripts/sting/debug.py ci log diagnose
+
+  report:
+    needs: [configure, build, test, diagnose]
+    if: ${{ always() && needs.configure.result == 'success' }}
+    runs-on: ${{ fromJSON(needs.configure.outputs.diagnosis_labels) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Publish counts and execution status
+        env:
+          STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
+          STING_BUILD_RESULT: ${{ needs.build.result }}
+          STING_WORKER_RESULT: ${{ needs.test.result }}
+          STING_DIAGNOSIS_RESULT: ${{ needs.diagnose.result }}
+        run: python3 -u scripts/sting/debug.py ci publish --root "$STING_RUN_DIR" 2>&1 | python3 scripts/sting/debug.py ci log publish

@@ -1,0 +1,234 @@
+name: STING Regression
+run-name: STING - ${{ inputs.mode || 'nightly' }}
+
+on:
+  schedule:
+    - cron: '33 15 * * *'
+  workflow_dispatch:
+    inputs:
+      servers:
+        description: Comma-separated runner host labels (defaults to STING_SERVERS)
+        type: string
+      build_host:
+        description: Build host from servers (defaults to first)
+        type: string
+      diagnosis_host:
+        description: Diagnosis host from servers (defaults to build host)
+        type: string
+      mode:
+        description: Static regression, one ELF, or nightly build
+        type: choice
+        options: [pilot10, pilot20, pilot100, full, targeted, nightly]
+        default: pilot10
+      slots:
+        description: Concurrent simulations per host (0 for automatic)
+        type: number
+        default: 0
+      replay_slots:
+        description: Concurrent waveform replays on the diagnosis host (0 for automatic)
+        type: number
+        default: 0
+      batch_root:
+        description: Frozen shared batch root (automatic continuation only)
+        type: string
+        default: ''
+      batch_index:
+        description: Frozen batch index (automatic continuation only)
+        type: string
+        default: '0'
+      framework_ref:
+        description: Framework commit (automatic continuation only)
+        type: string
+        default: ''
+      test_branch:
+        description: Targeted - XiangShan branch or full commit SHA containing the source to inspect
+        type: string
+      dut_commit:
+        description: Targeted - Expected full DUT commit SHA
+        type: string
+      emu_path:
+        description: Targeted - Absolute path to the existing executable EMU on the runner
+        type: string
+      elf_path:
+        description: Targeted - Absolute path to the ELF on the runner
+        type: string
+      nemu_path:
+        description: Targeted - Absolute path to the matching NEMU library (required unless no_diff is selected)
+        type: string
+      no_diff:
+        description: Targeted - Reproduce a self-check without NEMU (leave nemu_path empty)
+        type: boolean
+        default: false
+      backend:
+        description: Backend for targeted or manual nightly runs
+        type: choice
+        options: [default, gsim, verilator]
+        default: default
+      threads:
+        description: Targeted - Verilator threads when binary symbols cannot identify them
+        type: number
+        default: 1
+
+env:
+  STING_CI: '1'
+  STING_SERVERS: ${{ inputs.servers || vars.STING_SERVERS }}
+  STING_BUILD_HOST: ${{ inputs.build_host }}
+  STING_DIAGNOSIS_HOST: ${{ inputs.diagnosis_host }}
+  SUB2API_API_KEY: ''
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ (inputs.mode == 'targeted' || inputs.mode == 'nightly' || github.event_name == 'schedule') && github.run_id || 'sting-regression' }}
+  cancel-in-progress: false
+
+jobs:
+  nightly:
+    if: >-
+      ${{ (github.event_name == 'schedule' && vars.STING_NIGHTLY_ENABLED == 'true') ||
+          (github.event_name == 'workflow_dispatch' && inputs.mode == 'nightly') }}
+    uses: ./.github/workflows/sting-debug.yml
+    with:
+      servers: ${{ inputs.servers || vars.STING_SERVERS }}
+      build_host: ${{ inputs.build_host }}
+      diagnosis_host: ${{ inputs.diagnosis_host }}
+      backend: ${{ inputs.backend != 'default' && inputs.backend || vars.STING_NIGHTLY_BACKEND || 'verilator' }}
+      test_branch: kunminghu-v3
+      slots: ${{ inputs.slots || 0 }}
+      replay_slots: ${{ inputs.replay_slots || 0 }}
+      selection_seed: ${{ fromJSON(github.run_number) }}
+
+  targeted:
+    needs: config
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'targeted' }}
+    runs-on: ${{ fromJSON(needs.config.outputs.labels) }}
+    timeout-minutes: 1440
+    steps:
+      - name: Check required targeted inputs
+        env:
+          SOURCE_REF: ${{ inputs.test_branch }}
+          DUT_SHA: ${{ inputs.dut_commit }}
+          EMU_PATH: ${{ inputs.emu_path }}
+          ELF_PATH: ${{ inputs.elf_path }}
+        run: |
+          if [[ -z "$SOURCE_REF" || -z "$DUT_SHA" || -z "$EMU_PATH" || -z "$ELF_PATH" ]]; then
+            echo "::error::Targeted mode requires test_branch, dut_commit, emu_path and elf_path"
+            exit 1
+          fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.test_branch }}
+          path: sting-target-source
+          submodules: recursive
+          persist-credentials: false
+      - name: Validate requested source and run targeted case with automatic diagnosis
+        env:
+          EMU_PATH: ${{ inputs.emu_path }}
+          ELF_PATH: ${{ inputs.elf_path }}
+          NEMU_PATH: ${{ inputs.nemu_path }}
+          NO_DIFF: ${{ inputs.no_diff }}
+          SOURCE_COMMIT: ${{ inputs.dut_commit }}
+          BACKEND: ${{ inputs.backend == 'default' && 'gsim' || inputs.backend }}
+          EMU_THREADS: ${{ inputs.threads }}
+          SOURCE_DIR: ${{ github.workspace }}/sting-target-source
+        run: |
+          mode=()
+          if [[ "$NO_DIFF" == true ]]; then mode+=(--no-diff); fi
+          if [[ -n "$NEMU_PATH" ]]; then mode+=("--diff=$NEMU_PATH"); fi
+          python3 -u scripts/sting/debug.py targeted --ci-results \
+            --emu "$EMU_PATH" \
+            --elf "$ELF_PATH" \
+            --source "$SOURCE_DIR" \
+            --commit "$SOURCE_COMMIT" \
+            --backend "$BACKEND" \
+            --threads "$EMU_THREADS" \
+            "${mode[@]}" 2>&1 | python3 scripts/sting/debug.py ci log targeted
+
+  config:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'nightly' }}
+    runs-on: ubuntu-latest
+    outputs:
+      labels: ${{ steps.config.outputs.labels }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.framework_ref || github.sha }}
+      - id: config
+        run: python3 scripts/sting/debug.py ci config
+
+  plan:
+    if: ${{ inputs.mode != 'targeted' && inputs.mode != 'nightly' }}
+    needs: config
+    runs-on: ${{ fromJSON(needs.config.outputs.labels) }}
+    timeout-minutes: 120
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      run_dir: ${{ steps.plan.outputs.run_dir }}
+      root: ${{ steps.plan.outputs.root }}
+      index: ${{ steps.plan.outputs.index }}
+      next_index: ${{ steps.plan.outputs.next_index }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.framework_ref || github.sha }}
+      - id: plan
+        env:
+          STING_MODE: ${{ inputs.mode }}
+          STING_BATCH_ROOT: ${{ inputs.batch_root }}
+          STING_BATCH_INDEX: ${{ inputs.batch_index }}
+        run: python3 -u scripts/sting/debug.py ci plan 2>&1 | python3 scripts/sting/debug.py ci log plan
+
+  run:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.labels }}
+    timeout-minutes: 4200
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.framework_ref || github.sha }}
+      - name: Run assigned shard
+        env:
+          STING_RUN_DIR: ${{ matrix.run_dir }}
+          STING_SERVER: ${{ matrix.server }}
+          STING_SLOTS: ${{ inputs.slots }}
+        run: |
+          python3 -u scripts/sting/debug.py ci run 2>&1 | python3 scripts/sting/debug.py ci log run
+
+  summarize:
+    needs: [config, plan, run]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ${{ fromJSON(needs.config.outputs.labels) }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.framework_ref || github.sha }}
+      - name: Reconcile, diagnose and dispatch next batch
+        env:
+          STING_SLOTS: ${{ inputs.slots }}
+          STING_REPLAY_SLOTS: ${{ inputs.replay_slots }}
+          STING_RUN_DIR: ${{ needs.plan.outputs.run_dir }}
+          STING_BATCH_ROOT: ${{ needs.plan.outputs.root }}
+          STING_NEXT_INDEX: ${{ needs.plan.outputs.next_index }}
+          STING_BATCH_INDEX: ${{ needs.plan.outputs.index }}
+          STING_FRAMEWORK_REF: ${{ inputs.framework_ref || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -u scripts/sting/debug.py ci finalize 2>&1 | python3 scripts/sting/debug.py ci log finalize

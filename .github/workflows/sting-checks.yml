@@ -1,0 +1,19 @@
+name: STING Framework Checks
+
+on:
+  push:
+    paths: ['scripts/sting/**', '.github/workflows/sting-*.yml']
+  pull_request:
+    paths: ['scripts/sting/**', '.github/workflows/sting-*.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 -m unittest discover -s scripts/sting/tests -v

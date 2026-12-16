@@ -1,0 +1,529 @@
+import argparse
+import copy
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import ai_adapter
+import debug
+import regression
+
+
+class CIPipelineTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='sting-ci-test-')
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.settings = regression.load(debug.DEPLOYMENT)['ci']
+        self.settings['configured'] = True
+        self.settings['build_labels'] = ['self-hosted', 'epyc', 'builder']
+        self.settings['diagnosis_labels'] = ['self-hosted', 'epyc', 'debugger']
+        self.settings['servers'] = [dict(name=name, kind='epyc',
+                                         labels=['self-hosted', 'epyc', name]) for name in ['node-a', 'node-b']]
+        self.settings['results'] = str(self.root)
+        self.arguments = argparse.Namespace(xs_config='DefaultConfig', trace=True, num=10,
+                                           selection='random', selection_seed=42,
+                                           stop_after_failures=5)
+
+    def config(self):
+        return debug.runtime_config(self.settings, self.root, 'a' * 40, self.arguments)
+
+    def test_manual_routing_selects_only_requested_hosts(self):
+        with patch.dict(os.environ, dict(STING_SERVERS='node-a'), clear=True):
+            plan = debug.routes()
+            self.assertEqual(plan['build_labels'], ['self-hosted', 'epyc', 'node-a'])
+            self.assertEqual(plan['diagnosis_labels'], plan['build_labels'])
+            self.assertEqual(len(plan['servers']), 1)
+            os.environ.update(STING_SERVERS='node-a, node-b', STING_BUILD_HOST='node-b',
+                              STING_DIAGNOSIS_HOST='node-a')
+            plan = debug.routes()
+            self.assertEqual(plan['build_labels'][-1], 'node-b')
+            self.assertEqual(plan['diagnosis_labels'][-1], 'node-a')
+            self.assertEqual([row['name'] for row in plan['servers']], ['node-a', 'node-b'])
+
+    def test_host_validation_rejects_ambiguous_or_unselected_hosts(self):
+        for servers in ('', 'worker,', 'a, A', '../work', 'linux', 'node101', 'node1.example', 'a\nb'):
+            with self.subTest(servers=servers), patch.dict(os.environ, dict(STING_SERVERS=servers), clear=True):
+                with self.assertRaises(ValueError):
+                    debug.routes()
+        for role in ('STING_BUILD_HOST', 'STING_DIAGNOSIS_HOST'):
+            with patch.dict(os.environ, {'STING_SERVERS': 'node-a', role: 'node-b'}, clear=True):
+                with self.assertRaises(ValueError):
+                    debug.routes()
+
+    def test_runner_overlay_and_relative_identifiers(self):
+        local = self.root / 'local.json'
+        config = dict(ci=dict(results=str(self.root), corpus='/corpus'), ai=dict(base_url='https://ai.example/v1'))
+        regression.write_json(local, config)
+        with patch.dict(os.environ, dict(STING_CI='1', STING_SERVERS='node-a', STING_CI_CONFIG=str(local)), clear=True):
+            self.assertEqual(len(debug.deployment()['servers']), 1)
+            self.assertEqual(debug.ci_path('full-1/batch-00000'), self.root / 'full-1/batch-00000')
+            for value in ('../case', '/root', '.', 'a/b/c', 'a/../../x'):
+                with self.assertRaises(ValueError):
+                    debug.ci_path(value)
+            runtime = debug.runtime_config(debug.deployment(), self.root, 'a' * 40, self.arguments)
+            self.assertEqual(runtime['paths']['corpus'], '/corpus')
+            self.assertEqual(runtime['ai']['base_url'], 'https://ai.example/v1')
+            self.assertNotEqual(regression.load_config(debug.DEPLOYMENT)['paths']['corpus'], '/corpus')
+            config['ai']['api_key'] = 'invalid'
+            regression.write_json(local, config)
+            with self.assertRaisesRegex(ValueError, 'unsupported runner setting'):
+                debug.deployment()
+
+    def test_diagnosis_only_key_and_permissions(self):
+        key = self.root / 'api-key'
+        key.write_text('unit-test-value\n')
+        with patch.dict(os.environ, dict(STING_CI='1', STING_API_KEY_FILE=str(key), GH_TOKEN='private'), clear=True):
+            key.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, 'private file'):
+                regression.adapter_environment({})
+            key.chmod(0o600)
+            child = regression.adapter_environment({})
+            self.assertEqual(child['SUB2API_API_KEY'], 'unit-test-value')
+            self.assertNotIn('GH_TOKEN', child)
+            self.assertNotIn('STING_API_KEY_FILE', child)
+            self.assertNotIn('SUB2API_API_KEY', os.environ)
+
+    def test_single_server_ci_presets(self):
+        config = self.config()
+        config['servers'] = config['servers'][:1]
+        for mode in ['pilot10', 'pilot20', 'pilot100']:
+            self.assertEqual(len(regression.preset(config, mode, selected_hosts=True)['servers']), 1)
+
+    def test_gsim_worker_and_diagnosis_recheck_the_frozen_backend(self):
+        self.arguments.backend = 'gsim'
+        self.arguments.slots = 32
+        self.arguments.replay_slots = 12
+        config = self.config()
+        regression.write_json(self.root / 'config.json', config)
+        regression.write_json(self.root / 'build-identity.json', dict(artifacts=dict(nemu=dict(sha256='ref'))))
+        args = argparse.Namespace(root=str(self.root), server='node-a')
+        with patch.object(debug, 'bind_sources'), \
+                patch.object(debug.socket, 'gethostname', return_value='node-a.example.com'), \
+                patch.object(regression, 'digest', return_value='ref'), \
+                patch.object(debug, 'load_profile') as load, \
+                patch.object(regression, 'SharedQueue') as queue, \
+                patch.object(regression, 'queue_preflight'), patch.object(regression, 'run_queue', return_value=0) as run, \
+                patch.dict(os.environ, {config['ai']['api_key_env']: 'fixture'}), \
+                patch.object(ai_adapter, 'load_debug_skill'), patch.object(regression, 'diagnose', return_value=0) as diagnose:
+            queue.return_value.config = config
+            self.assertEqual(debug.worker(args), 0)
+            self.assertEqual(debug.diagnose_ci(args), 0)
+            self.assertEqual(run.call_args.kwargs['slots'], 32)
+            self.assertEqual(diagnose.call_args.kwargs['replay_slots'], 12)
+            self.assertEqual([call.args[2] for call in load.call_args_list], ['gsim', 'gsim'])
+
+    def test_runtime_uses_clean_config_shared_artifacts_and_global_budget(self):
+        config = self.config()
+        self.assertNotIn('ci', config)
+        self.assertNotIn('fault_injection_profile', config)
+        self.assertNotIn('fault_injection', config['dut'])
+        self.assertNotIn('fault_injection', config)
+        self.assertEqual(config['dut']['commit'], 'a' * 40)
+        self.assertEqual(config['execution']['selection_seed'], 42)
+        self.assertEqual(config['queue']['stop_after_failures'], 5)
+        self.assertTrue(config['queue']['archive_failure_logs'])
+        self.assertFalse(config['ai']['auto_diagnose'])
+        self.assertEqual(config['ai']['budget_state_dir'], str(self.root / 'ai-state'))
+        self.assertEqual(config['ai']['command'][1], str(self.root / 'framework/scripts/sting/ai_adapter.py'))
+        self.assertNotIn('max_workers', config['replay'])
+        self.assertNotIn('max_workers', config['resources'])
+        self.assertEqual((config['execution']['slots'], config['replay']['slots']), (0, 0))
+        self.assertTrue(all('slots' not in host for host in config['servers']))
+        self.assertEqual(config['replay']['max_cases'], 10)
+        self.assertEqual(config['servers'], self.settings['servers'])
+
+    def test_dated_ci_uses_same_public_layout_and_hides_build_files(self):
+        public = self.root / 'result20261211-123456-ci-123-1'
+        build = public / '.sting/ci'
+        config = debug.runtime_config(self.settings, build, 'a' * 40, self.arguments)
+        self.assertEqual(debug.run_directory(build), public)
+        self.assertEqual(regression.queue_directory(config, 'tests'), public)
+        self.assertEqual(config['paths']['emu'], str(build / 'XiangShan/build/emu'))
+        self.assertTrue(config['queue']['compact_output'])
+
+    def test_hosted_configure_needs_no_private_settings(self):
+        with patch.object(regression, 'runner_config', side_effect=AssertionError('runner only')), \
+                patch.object(debug, 'ci_output') as output, \
+                patch.dict(os.environ, dict(GITHUB_RUN_ID='123', GITHUB_RUN_ATTEMPT='2',
+                                             STING_SERVERS='node-a', STING_CI='1'), clear=True):
+            debug.configure()
+        values = dict(call.args for call in output.call_args_list)
+        self.assertRegex(values['run_dir'], r'^result\d{8}-\d{6}-ci-123-2$')
+        self.assertNotIn('root', values)
+        self.assertEqual(values['matrix']['include'], [dict(server='node-a', labels=['self-hosted', 'epyc', 'node-a'])])
+
+    def test_runner_preflight_log_and_summary_are_local(self):
+        config = self.root / 'local.json'
+        key = self.root / 'api-key'
+        skill = self.root / 'SKILL.md'
+        skill.write_text(ai_adapter.REPORT_CONTRACT)
+        (self.root / 'filelist.txt').touch()
+        output = self.root / 'github-output'
+        summary = self.root / 'github-summary'
+        regression.write_json(config, dict(ci=dict(results=str(self.root), corpus=str(self.root)),
+                                           ai=dict(base_url='https://ai.example/v1')))
+        env = dict(os.environ, STING_CI='1', STING_CI_CONFIG=str(config), STING_API_KEY_FILE=str(key),
+                   STING_DEBUG_SKILL=str(skill), STING_SERVERS=debug.socket.gethostname().split('.')[0],
+                   GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary), GITHUB_RUN_ID='42',
+                   GITHUB_RUN_ATTEMPT='1', SUB2API_API_KEY='')
+        def step(command):
+            return subprocess.run(['bash', '-eo', 'pipefail', '-c', command], cwd=debug.ROOT, env=env,
+                                  capture_output=True, text=True)
+        command = 'python3 -B scripts/sting/debug.py ci '
+        run = step(command + 'configure')
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn(str(self.root), output.read_text())
+        values = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual(len(json.loads(values['matrix'])['include']), 1)
+        env['STING_RUN_DIR'] = values['run_dir']
+        test = command + 'readiness 2>&1 | ' + command + 'log readiness'
+        self.assertNotEqual(step(test).returncode, 0)
+        key.write_text('unit-test-only')
+        key.chmod(0o600)
+        run = step(test)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout + run.stderr, '')
+        log = self.root / env['STING_RUN_DIR'] / 'ci.log'
+        self.assertIn('[readiness]', log.read_text())
+        self.assertNotIn(key.read_text(), log.read_text())
+        self.assertFalse(summary.exists())
+
+    def test_runner_plan_uses_relative_names_and_selected_workers(self):
+        local = self.root / 'local.json'
+        regression.write_json(local, dict(ci=dict(results=str(self.root), corpus='/corpus')))
+        env = dict(STING_CI='1', STING_CI_CONFIG=str(local), STING_SERVERS='node-b,node-a',
+                   STING_DIAGNOSIS_HOST='node-a', STING_MODE='pilot20', GITHUB_RUN_ID='10',
+                   GITHUB_RUN_ATTEMPT='1', GITHUB_OUTPUT=str(self.root / 'outputs'))
+        def plan(config, run_id):
+            self.assertEqual([s['name'] for s in config['servers']], ['node-b', 'node-a'])
+            directory = self.root / run_id
+            directory.mkdir()
+            regression.write_json(directory / 'matrix.json', dict(include=[
+                dict(server=host['name'], labels=host['labels'], run_dir=str(directory))
+                for host in config['servers']]))
+            return directory
+
+        with patch.dict(os.environ, env, clear=True), patch.object(debug, 'check_diagnosis'), \
+                patch.object(regression, 'plan', side_effect=plan), \
+                patch.object(debug.socket, 'gethostname', return_value='node-a.domain'):
+            debug.ci_command(argparse.Namespace(ci_action='plan'))
+        values = dict(line.split('=', 1) for line in (self.root / 'outputs').read_text().splitlines())
+        self.assertEqual(values['run_dir'], 'pilot20-10-1')
+        self.assertNotIn(str(self.root), values['matrix'])
+        self.assertTrue(all(row['run_dir'] == values['run_dir'] for row in json.loads(values['matrix'])['include']))
+
+    def test_batch_continuation_keeps_roles_without_absolute_paths(self):
+        env = dict(STING_CI='1', STING_SERVERS='node-a,node-b', STING_BUILD_HOST='node-b',
+                   STING_DIAGNOSIS_HOST='node-a', STING_BATCH_ROOT='full-1', STING_BATCH_INDEX='1',
+                   STING_RUN_DIR='full-1/batch-00001', STING_NEXT_INDEX='2', GITHUB_REF_NAME='test',
+                   GITHUB_SHA='a' * 40, GITHUB_REPOSITORY='owner/test')
+        with patch.dict(os.environ, env, clear=True), patch.object(debug, 'ci_path', side_effect=lambda p: self.root / p), \
+                patch.object(regression, 'summarize', return_value=dict(ok=True)), \
+                patch.object(regression, 'diagnose', return_value=0), patch.object(regression, 'aggregate_batches'), \
+                patch.object(debug.subprocess, 'run') as dispatch:
+            self.assertEqual(debug.static_ci('finalize'), 0)
+        inputs = json.loads(dispatch.call_args.kwargs['input'])['inputs']
+        self.assertEqual(inputs['batch_root'], 'full-1')
+        for field in ('servers', 'build_host', 'diagnosis_host'):
+            self.assertEqual(inputs[field], env['STING_' + field.upper()])
+
+    def test_ci_pipeline_merges_output_and_preserves_failure(self):
+        env = dict(os.environ, STING_RUN_DIR=str(self.root), SUB2API_API_KEY='fixture-private-key',
+                   GITHUB_STEP_SUMMARY=str(self.root / 'summary'))
+        command = ('(echo output; echo "error $SUB2API_API_KEY" >&2; exit 7) 2>&1 | '
+                   'python3 scripts/sting/debug.py ci log worker')
+        run = subprocess.run(['bash', '-eo', 'pipefail', '-c', command], cwd=debug.ROOT, env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 7, run.stderr)
+        self.assertEqual(run.stdout + run.stderr, '')
+        log = (self.root / 'ci.log').read_text()
+        self.assertIn('[worker]', log)
+        self.assertIn('output', log)
+        self.assertIn('error [REDACTED]', log)
+        self.assertNotIn('fixture-private-key', log)
+        self.assertFalse((self.root / 'summary').exists())
+
+    def test_parallel_log_writers_keep_all_records(self):
+        def write(worker):
+            for case in range(10):
+                with debug.ci_log_file(self.root / 'ci.log', concurrent=True) as log:
+                    log.write(f'{worker}-{case}\n'.encode())
+        with debug.concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(write, range(4)))
+        self.assertCountEqual((self.root / 'ci.log').read_text().splitlines(),
+                              [f'{worker}-{case}' for worker in range(4) for case in range(10)])
+        self.assertFalse((self.root / '.ci-log-write').exists())
+
+    def test_ci_log_follows_directory_chosen_by_plan_or_targeted(self):
+        output = self.root / 'outputs'
+        output.touch()
+        run = self.root / 'result'
+        run.mkdir()
+        def stream():
+            yield 'early output\n'
+            debug.ci_output('run_dir', str(run))
+            yield 'running\n'
+        with patch.dict(os.environ, dict(GITHUB_OUTPUT=str(output), GITHUB_RUN_ID='123',
+                                         GITHUB_RUN_ATTEMPT='1'), clear=True), \
+                patch.object(regression, 'load_config', return_value=dict(paths=dict(results=str(self.root)))), \
+                patch.object(sys, 'stdin', stream()):
+            debug.ci_log('targeted')
+        text = (run / 'ci.log').read_text()
+        self.assertIn('early output', text)
+        self.assertIn('running', text)
+        self.assertFalse((self.root / 'ci-123-1.log').exists())
+
+    def test_ci_progress_includes_live_batch_and_completed_batches(self):
+        root = self.root / 'full-123-1'
+        first, second = root / 'batch-00000', root / 'batch-00001'
+        for directory in (first, second):
+            directory.mkdir(parents=True)
+            (directory / 'ci.log').touch()
+            (directory / 'seal.json').touch()
+        regression.write_json(root / 'batches.json', dict(total=10,
+                              batches=[dict(run_dir=str(path)) for path in (first, second)]))
+        regression.write_json(first / 'summary.json', dict(total=5, passed=5, failed=0, input_errors=0))
+        regression.write_json(second / 'manifest.json', [{}] * 5)
+        (second / 'host').mkdir()
+        regression.save_progress(second / 'host', 3, 1)
+        with patch.object(regression, 'load_config', return_value=dict(paths=dict(results=str(self.root)))), \
+                patch.object(sys, 'argv', ['regression.py', 'progress', '--ci']), \
+                patch.object(sys, 'stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(regression.main(), 0)
+            self.assertIn('PASS=7  non-PASS=1  已完成=8/10  未完成=2', out.getvalue())
+
+    def test_configuration_and_no_wave_are_user_selectable(self):
+        self.arguments.xs_config = 'OtherConfig'
+        self.arguments.trace = False
+        config = self.config()
+        self.assertEqual(config['dut']['config'], 'OtherConfig')
+        self.assertFalse(config['replay']['enabled'])
+        self.assertEqual(config['ai']['waveform_rounds'], 0)
+        self.assertTrue(config['simulation']['build_profile'].endswith('profile.json'))
+
+    def test_bind_sources_does_not_analyze_framework_as_dut(self):
+        with patch.dict(os.environ), patch.object(ai_adapter, 'REPOSITORY'), patch.object(ai_adapter, 'SOURCE_ROOTS'):
+            debug.bind_sources(self.root)
+            self.assertEqual(ai_adapter.SOURCE_ROOTS, [self.root / 'XiangShan', self.root / 'NEMU'])
+            self.assertEqual(os.environ['STING_DUT_ROOT'], str(self.root / 'XiangShan'))
+
+    def test_dirty_source_is_rejected(self):
+        with patch.object(debug, 'git', return_value=' M src/Bug.scala'):
+            with self.assertRaisesRegex(ValueError, 'dirty source'):
+                debug.clean_source(self.root)
+
+    def test_wrong_submodule_revision_is_rejected(self):
+        with patch.object(debug, 'git', side_effect=['', '', '+abc difftest']):
+            with self.assertRaisesRegex(ValueError, 'exact initialized'):
+                debug.clean_source(self.root)
+
+    def test_worker_rejects_wrong_host_before_running(self):
+        regression.write_json(self.root / 'config.json', self.config())
+        arguments = argparse.Namespace(root=str(self.root), server='assigned')
+        with patch.object(debug, 'bind_sources'), patch.object(debug.socket, 'gethostname', return_value='other'):
+            with self.assertRaisesRegex(ValueError, 'host mismatch'):
+                debug.worker(arguments)
+
+    def test_failure_log_is_archived_before_result_publication(self):
+        queue = regression.SharedQueue.__new__(regression.SharedQueue)
+        queue.directory = self.root / 'queue'
+        queue.config = dict(queue=dict(archive_failure_logs=True))
+        queue.failure_limit = 0
+        entry = dict(id='ab1234', path='case.elf.zst')
+        owner = dict(session='owner', hostname='worker')
+        destination = queue.directory / 'claims/ab/ab1234'
+        destination.mkdir(parents=True)
+        regression.write_json(destination / 'owner.json', owner)
+        source = self.root / 'original.log'
+        source.write_text('mismatch original evidence')
+        record = dict(entry, status='failed', attempts=[dict(log_path=str(source), log_sha256=regression.digest(source))])
+        original = copy.deepcopy(record)
+        queue.finish(entry, owner, record)
+        saved = regression.load(destination / 'result.json')
+        source.unlink()
+        self.assertEqual(Path(saved['attempts'][0]['log_path']).read_text(), 'mismatch original evidence')
+        self.assertEqual(record, original)
+
+    def test_wave_delivery_replaces_local_symlinks_with_shared_files(self):
+        directory = self.root / 'queue-tests'
+        case = directory / 'failures/case'
+        case.mkdir(parents=True)
+        source = self.root / 'local.fst'
+        source.write_bytes(b'wave data')
+        wave = case / 'wave.fst'
+        wave.symlink_to(source)
+        with patch.object(debug.shutil, 'disk_usage', return_value=argparse.Namespace(free=100 * 1024 ** 3)):
+            debug.preserve_waves(directory)
+        source.unlink()
+        self.assertFalse(wave.is_symlink())
+        self.assertEqual(wave.read_bytes(), b'wave data')
+
+    def test_wave_delivery_refuses_full_shared_disk(self):
+        case = self.root / 'failures/case'
+        case.mkdir(parents=True)
+        source = self.root / 'local.fst'
+        source.write_bytes(b'wave')
+        wave = case / 'wave.fst'
+        wave.symlink_to(source)
+        with patch.object(debug.shutil, 'disk_usage', return_value=argparse.Namespace(free=0)):
+            with self.assertRaisesRegex(RuntimeError, 'shared disk'):
+                debug.preserve_waves(self.root)
+        self.assertTrue(wave.is_symlink())
+
+    def test_report_exports_only_status_and_counts(self):
+        directory = self.root / 'queue-tests'
+        case = directory / 'failures/case'
+        case.mkdir(parents=True)
+        (case / 'analysis.md').write_text('private diagnosis')
+        (directory / 'seal.json').touch()
+        regression.write_json(directory / 'summary.json', dict(total=5, passed=3, failed=1, input_errors=1))
+        summary = self.root / 'summary'
+        env = dict(GITHUB_STEP_SUMMARY=str(summary), STING_BUILD_RESULT='success',
+                   STING_WORKER_RESULT='success', STING_DIAGNOSIS_RESULT='success')
+        with patch.dict(os.environ, env):
+            self.assertEqual(debug.publish_ci(argparse.Namespace(root=str(self.root))), 1)
+        self.assertEqual(summary.read_text(), '## STING · failure\n\nTotal 5 · PASS 3 · FAIL 2 · Pending 0\n')
+        self.assertEqual((case / 'analysis.md').read_text(), 'private diagnosis')
+
+    def test_build_failure_exposes_no_paths_or_arbitrary_status(self):
+        summary = self.root / 'summary'
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), STING_BUILD_RESULT='failure',
+                        STING_DIAGNOSIS_RESULT='private diagnosis'):
+            debug.publish_ci(argparse.Namespace(root=str(self.root / 'missing')))
+        self.assertEqual(summary.read_text(), '## STING · failure\n\nCounts unavailable\n')
+
+    def test_readiness_rejects_missing_key_before_expensive_build(self):
+        with patch.object(debug, 'deployment', return_value=self.settings), \
+                patch.dict(os.environ, {}, clear=True), patch.object(ai_adapter, 'load_debug_skill') as skill:
+            with self.assertRaisesRegex(ValueError, 'before building'):
+                debug.readiness(argparse.Namespace())
+        skill.assert_not_called()
+
+    def test_build_snapshots_before_native_nemu_and_emu_and_then_seals(self):
+        self.check_backend_build('verilator')
+
+    def test_gsim_ci_pins_native_target_profile_and_one_thread(self):
+        self.check_backend_build('gsim')
+
+    def check_backend_build(self, backend):
+        dut = self.root / 'checkout-dut'
+        nemu = self.root / 'checkout-nemu'
+        dut.mkdir()
+        nemu.mkdir()
+        target = self.root / 'run'
+        arguments = copy.copy(self.arguments)
+        arguments.root = str(target)
+        arguments.dut_checkout = str(dut)
+        arguments.nemu_checkout = str(nemu)
+        arguments.threads = 7
+        arguments.backend = backend
+        sequence = []
+
+        def native_build(command, **kwargs):
+            self.assertTrue((target / 'before.json').is_file())
+            self.assertIn('NEMU_HOME', kwargs['env'])
+            self.assertEqual(kwargs['env']['NOOP_HOME'], str(target / 'XiangShan'))
+            self.assertNotIn('shell', kwargs)
+            sequence.append((command, kwargs['cwd']))
+
+        with patch.object(debug, 'deployment', return_value=self.settings), \
+                patch.object(debug, 'clean_source') as clean, \
+                patch.object(debug, 'bind_sources'), \
+                patch.object(debug, 'git', return_value='a' * 40), \
+                patch.object(debug, 'check_resources') as resources, \
+                patch.object(debug, 'source_snapshot', return_value={'sources': 'fixture'}), \
+                patch.object(debug.subprocess, 'run', side_effect=native_build), \
+                patch.object(debug, 'seal_profile') as seal, \
+                patch.object(regression, 'artifact_info', return_value={'emu': {}, 'nemu': {}}), \
+                patch.object(regression, 'queue_config', side_effect=lambda config, *_: config), \
+                patch.object(regression.SharedQueue, 'join') as join:
+            debug.build(arguments)
+        self.assertEqual(clean.call_count, 2)
+        resources.assert_called_once()
+        self.assertEqual(sequence[0][0], ['make', self.settings['nemu_config']])
+        self.assertEqual(sequence[1][1], target / 'NEMU')
+        self.assertEqual(sequence[2][1], target / 'XiangShan')
+        native = backend == 'gsim'
+        self.assertEqual(sequence[2][0][1], 'gsim' if native else 'emu')
+        self.assertIn('GSIM=1' if native else 'GSIM=0', sequence[2][0])
+        self.assertIn('EMU_THREADS=1' if native else 'EMU_THREADS=7', sequence[2][0])
+        self.assertEqual(seal.call_args.args[3], backend)
+        self.assertEqual(seal.call_args.args[-1], target / f'XiangShan/build/{backend}-compile')
+        frozen = join.call_args.args[0]
+        self.assertEqual(frozen['simulation']['backend'], backend)
+        self.assertEqual(frozen['simulation']['threads'], 1 if native else 'auto')
+        self.assertEqual(frozen['replay']['mode'], 'window' if native else 'auto')
+        self.assertEqual(list(frozen['replay']['profiles']), [backend])
+        self.assertIn('EMU_TRACE=fst', sequence[2][0])
+        seal.assert_called_once()
+        join.assert_called_once()
+        self.assertTrue((target / 'framework/scripts/sting/ai_adapter.py').is_file())
+
+    def test_corrupt_log_is_not_published_as_terminal_result(self):
+        queue = regression.SharedQueue.__new__(regression.SharedQueue)
+        queue.directory = self.root / 'queue'
+        queue.config = dict(queue=dict(archive_failure_logs=True))
+        queue.failure_limit = 0
+        entry = dict(id='ab1234', path='case.elf.zst')
+        owner = dict(session='owner', hostname='worker')
+        destination = queue.directory / 'claims/ab/ab1234'
+        destination.mkdir(parents=True)
+        regression.write_json(destination / 'owner.json', owner)
+        source = self.root / 'original.log'
+        source.write_text('changed')
+        record = dict(entry, status='failed', attempts=[dict(log_path=str(source), log_sha256='0' * 64)])
+        with self.assertRaisesRegex(RuntimeError, 'changed while archiving'):
+            queue.finish(entry, owner, record)
+        self.assertFalse((destination / 'result.json').exists())
+
+    def test_ci_cli_routes_each_stage_to_its_handler(self):
+        for action, handler, flags in [
+                ('readiness', 'readiness', []),
+                ('worker', 'worker', ['--root', '/fixture', '--server', 'node-a']),
+                ('build', 'build', ['--root', '/fixture', '--dut-checkout', 'dut', '--nemu-checkout', 'nemu']),
+                ('diagnose', 'diagnose_ci', ['--root', '/fixture']),
+                ('publish', 'publish_ci', ['--root', '/fixture'])]:
+            argv = ['debug.py', 'ci', action, *flags]
+            with self.subTest(action=action), patch.object(sys, 'argv', argv), \
+                    patch.object(debug, handler, return_value=0) as stage:
+                self.assertEqual(debug.main(), 0)
+                self.assertEqual(stage.call_args.args[0].ci_action, action)
+
+    def test_new_workflow_uses_independent_always_diagnosis_and_report(self):
+        workflow = (debug.ROOT / '.github/workflows/sting-debug.yml').read_text()
+        self.assertIn('workflow_call:', workflow)
+        self.assertIn('options: [verilator, gsim]', workflow)
+        self.assertIn('--backend "$BACKEND"', workflow)
+        scheduler = (debug.ROOT / '.github/workflows/sting-regression.yml').read_text()
+        self.assertIn('STING_NIGHTLY_BACKEND', scheduler)
+        self.assertIn("vars.STING_NIGHTLY_ENABLED == 'true'", scheduler)
+        self.assertIn('uses: ./.github/workflows/sting-debug.yml', scheduler)
+        self.assertIn('debug.py targeted', scheduler)
+        for text, stages in [(workflow, ('readiness', 'build', 'worker', 'diagnose', 'publish')),
+                             (scheduler, ('plan', 'run', 'finalize', 'targeted'))]:
+            self.assertIn('shell: bash', text)
+            self.assertNotIn('upload-artifact', text)
+            self.assertNotIn('secrets.SUB2API_API_KEY', text)
+            for key in ('servers', 'build_host', 'diagnosis_host'):
+                self.assertIn('inputs.' + key, text)
+            for stage in stages:
+                self.assertIn('2>&1 | python3 scripts/sting/debug.py ci log ' + stage, text)
+        self.assertIn("inputs.mode != 'targeted' && inputs.mode != 'nightly'", scheduler)
+        self.assertNotIn('pull_request:', scheduler)
+        self.assertIn("always() && needs.build.result == 'success'", workflow)
+        self.assertIn("always() && needs.configure.result == 'success'", workflow)
+        self.assertIn('fail-fast: false', workflow)
+        self.assertNotIn('pull_request:', workflow)
+
+
+if __name__ == '__main__':
+    unittest.main()

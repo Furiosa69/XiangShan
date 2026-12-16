@@ -1,0 +1,128 @@
+{
+  "schema": 1,
+  "simulation": {"backend": "verilator", "threads": "auto"},
+  "replay": {"enabled": false, "mode": "auto", "max_cases": 2, "max_attempts": 2,
+             "timeout_seconds": 180, "total_timeout_seconds": 600,
+             "max_cycles": 2000000, "max_wave_mib": 256, "max_total_wave_mib": 512,
+             "max_case_disk_mib": 4096, "memory_gib": 16, "fork_interval_seconds": 1,
+             "window_before_cycles": 2000, "window_after_cycles": 100, "profiles": {}},
+  "dut": {"commit": "bb591858e1c528044d876e585404f322fc7bf04e", "config": "DefaultConfig"},
+  "paths": {
+    "corpus": "/srv/sting/corpus",
+    "emu": "/srv/sting/xs-env/XiangShan/build/emu",
+    "nemu": "/srv/sting/xs-env/NEMU/build/riscv64-nemu-interpreter-so",
+    "results": "/srv/sting/sting-results",
+    "scratch": "/tmp/sting-local"
+  },
+  "servers": [
+    {"name": "worker-a.example", "kind": "epyc", "labels": ["self-hosted", "epyc", "worker-a"]}
+  ],
+  "resources": {
+    "idle_core_max_utilization": 0.15,
+    "sample_seconds": 1,
+    "memory_gib_per_test": 0.25,
+    "memory_reserve_gib": 64,
+    "minimum_disk_free_gib": 8,
+    "numa": true,
+    "numa_policy": "spread",
+    "bind_physical_cores": true,
+    "monitor_interval_seconds": 1,
+    "cgroup_root": null,
+    "require_cgroup": false,
+    "admission_timeout_seconds": 300
+  },
+  "execution": {
+    "selection": "all",
+    "selection_seed": 1,
+    "limit": 0,
+    "minimum_servers": 1,
+    "seed": 1,
+    "timeout_seconds": 5400,
+    "max_log_mib": 16,
+    "max_decoded_mib": 64,
+    "max_telemetry_mib": 2,
+    "memory_base": 2147483648,
+    "memory_bytes": 8589934592,
+    "max_instr": 5000000,
+    "instr_cap": 5000000,
+    "retries": 0
+  },
+  "staging": {"mode": "copy", "retain_pass_logs": false, "retain_pass_telemetry": false,
+              "retain_failure_telemetry": false, "compact_records": true, "failure_log_bytes": 65536},
+  "queue": {"name": "manual", "filelist": "filelist.txt", "initialization_timeout_seconds": 300},
+  "scheduling": {
+    "byte_weight": 0.25,
+    "runtime_weight": 0.75,
+    "history_summaries": []
+  },
+  "batch": {
+    "job_hours": 70,
+    "safety_fraction": 0.8,
+    "mean_instructions": 910500,
+    "instructions_per_slot_second": null,
+    "seconds_per_case": null,
+    "calibration_summary": null,
+    "expected_full_cases": 200000
+  },
+  "ai": {
+    "enabled": true,
+    "auto_diagnose": true,
+    "controller_hostname": "worker-b.example",
+    "queue_wait_timeout_seconds": 259200,
+    "command": ["/usr/bin/python3", "/srv/sting/xs-env/XiangShan/scripts/sting/ai_adapter.py"],
+    "timeout_seconds": null,
+    "limit_enforcement": false,
+    "base_url": "https://sting-ai.example.invalid/v1",
+    "model": "gpt-5.5",
+    "api_key_env": "SUB2API_API_KEY",
+    "request_timeout_seconds": null,
+    "retries": 2,
+    "usd_per_million_tokens": 0.25264,
+    "budget_timezone": "Asia/Shanghai"
+  },
+  "deployment": {"pilot100_accepted": false},
+  "ci": {
+    "corpus": "/srv/sting/corpus",
+    "results": "/srv/sting/results",
+    "scratch": "/tmp/sting-ci",
+    "nemu_repository": "OpenXiangShan/NEMU",
+    "nemu_ref": "master",
+    "nemu_config": "riscv64-xs-ref_defconfig",
+    "compiler_jobs": 8
+  },
+  "fault_injection_profile": {
+    "replay": {
+      "enabled": true,
+      "timeout_seconds": 300,
+      "total_timeout_seconds": 900,
+      "profiles": {
+        "verilator": "/tmp/sting-local/stage6-native-verilator-bbz35ury/profile.json",
+        "gsim": "/tmp/sting-local/stage6-native-gsim-in4p2kam/profile.json"
+      }
+    },
+    "dut": {
+      "fault_injection": {
+        "id": "ai-debug-seven-bugs-v1",
+        "sources_sha256": {
+          "src/main/scala/xiangshan/backend/fu/Alu.scala": "3ed9c0c3cba5c93163cd7e2fe184889acc8e36a557100c1bb91dc34f3e768167",
+          "src/main/scala/xiangshan/backend/fu/Bku.scala": "28c24a171799611d97c66a761db4484ad8e21d196167af57a29e4ab939cccfb4",
+          "src/main/scala/xiangshan/backend/fu/SRT16Divider.scala": "d5f14020a5121236c8c27237de14907a407d57bb75a974b85acad41b64ed62fb",
+          "src/main/scala/xiangshan/backend/fu/wrapper/MulUnit.scala": "8484fc99cc947c787f683d419c6aa10c4d41e8a5a4551e3467d46c8695b948a7",
+          "src/main/scala/xiangshan/mem/pipeline/NewLoadUnit.scala": "f2b37cbd9d109c9a90023f20e31e3bde8adbb0c59b4aec3841a052cf580c2fb7",
+          "src/main/scala/xiangshan/mem/pipeline/NewStoreUnit.scala": "b9c4901b8faba5f9c59bffa0db6d7984e4f9563ec9823989808018ec7a3c0c10"
+        }
+      },
+      "commit": "bb591858e1c528044d876e585404f322fc7bf04e"
+    },
+    "execution": {
+      "selection": "random",
+      "limit": 300
+    },
+    "queue": {
+      "name": "ai-debug-seven-bugs-v1"
+    },
+    "ai": {
+      "model": "gpt-6.3-astra"
+    }
+  }
+}

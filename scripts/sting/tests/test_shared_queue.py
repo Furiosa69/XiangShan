@@ -1,0 +1,744 @@
+import copy
+import multiprocessing
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+import ai_adapter
+import debug
+import regression
+from test_regression import executable_elf
+
+
+def claim_worker(directory, token):
+    queue = regression.SharedQueue(directory)
+    owner = dict(session=token, hostname=token, pid=os.getpid())
+    while entry := queue.claim(owner):
+        queue.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
+                                        elapsed_seconds=1, attempts=[]))
+
+
+def join_worker(config, results):
+    queue = regression.SharedQueue.join(config, 'race')
+    results.put(str(queue.directory))
+
+
+class SharedQueueTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix='sting-queue-test-')
+        self.root = Path(self.temporary.name)
+        self.config = regression.load_config(ROOT / 'config.json')
+        self.config['simulation'] = dict(backend='verilator', threads=1)
+        self.config['ai']['enabled'] = False
+        self.config['paths'] = {key: str(self.root / key) for key in self.config['paths']}
+        self.config['resources'].update(numa=False, sample_seconds=0.01,
+                                        minimum_disk_free_gib=0, memory_reserve_gib=0,
+                                        admission_timeout_seconds=0.1)
+        self.config['execution'].update(retries=0, timeout_seconds=2, max_log_mib=1,
+                                        max_decoded_mib=1, memory_bytes=1024 * 1024)
+        self.config['scheduling']['history_summaries'] = []
+        self.config['queue']['initialization_timeout_seconds'] = 0.02
+        self.corpus = self.root / 'corpus'
+        self.corpus.mkdir()
+        (self.root / 'scratch').mkdir()
+        self.emulator = self.root / 'emu'
+        self.emulator.write_text('#!/usr/bin/env python3\n' +
+                                  repr('Commit SHA is: ' + self.config['dut']['commit'][:10] + ', dirty: 0') +
+                                  '\nprint("HIT GOOD TRAP")\nprint("Core-0 instrCnt = 123")\n')
+        self.emulator.chmod(0o755)
+        (self.root / 'nemu').write_bytes(b'mock nemu')
+        self.cpu = min(os.sched_getaffinity(0))
+        self.slot = dict(cpu=self.cpu, node=0, socket='0', core=str(self.cpu))
+        regression.STOP.clear()
+
+    def tearDown(self):
+        regression.STOP.clear()
+        self.temporary.cleanup()
+
+    def cases(self, count):
+        for index in range(count):
+            (self.corpus / f'{index:04d}.elf').write_bytes(executable_elf())
+        self.filelist = self.corpus / 'filelist.txt'
+        self.filelist.write_text(''.join(str(self.corpus / f'{index:04d}.elf') + '\n' for index in range(count)))
+
+    def queue(self, name='test', total=0):
+        config = regression.queue_config(self.config, 'all', total, 1)
+        return regression.SharedQueue.join(config, name)
+
+    def run_mock(self, queue, number=0, run_case=None):
+        config = copy.deepcopy(queue.config)
+        with patch.object(regression, 'admit', return_value=dict(slots=[self.slot], cgroups=[])):
+            if run_case is not None:
+                with patch.object(regression, 'run_case', side_effect=run_case):
+                    return regression.run_queue(queue, config, number)
+            return regression.run_queue(queue, config, number)
+
+    def test_targeted_reference_is_explicit_and_frozen(self):
+        self.cases(1)
+        ini = self.root / 'dram.ini'
+        ini.touch()
+        reference = self.root / 'custom-ref.so'
+        reference.write_bytes(b'custom reference')
+        config_path = self.root / 'test-config.json'
+        shared = self.root / 'shared'
+        local = self.root / 'custom-results'
+        regression.write_json(config_path, dict(self.config, ci=dict(results=str(shared))))
+        commit = self.config['dut']['commit']
+        base = ['debug.py', 'targeted', '--config', str(config_path), '--emu', str(self.emulator),
+                '--elf', str(self.corpus / '0000.elf'), '--source', str(self.root), '--commit', commit,
+                '--scratch', str(self.root / 'scratch'),
+                '--backend', 'verilator', '--threads', '1', '--dramsim3-ini', str(ini)]
+        for options in [['--diff', str(reference), '--results', str(local)], ['--no-diff', '--ci-results']]:
+            with self.subTest(options=options), patch.object(sys, 'argv', base + options), \
+                    patch.object(debug, 'target_git', side_effect=[commit, '']), \
+                    patch.object(ai_adapter, 'REPOSITORY'), patch.object(ai_adapter, 'SOURCE_ROOTS'), \
+                    patch.dict(os.environ), patch.object(debug, 'source_snapshot', return_value={}), \
+                    patch.object(regression, 'dispatch_queue', return_value=0) as dispatch:
+                self.assertEqual(debug.main(), 0)
+                state = Path(dispatch.call_args.args[0].config).parent
+                self.assertEqual(state.parent.parent, shared if '--ci-results' in options else local)
+                queue = regression.SharedQueue(state)
+                self.assertEqual(queue.config['queue'].get('archive_failure_logs', False), '--ci-results' in options)
+                identity = regression.load(state / 'build-identity.json')
+                enabled = '--diff' in options
+                self.assertEqual(identity['command_constraints']['diff'], enabled)
+                self.assertEqual('nemu' in queue.artifacts, enabled)
+                if enabled:
+                    self.assertEqual(identity['nemu'], dict(path=str(reference), sha256=regression.digest(reference)))
+                self.run_mock(queue)
+                result = regression.load(next(state.glob('claims/*/*/result.json')))
+                command = result['attempts'][0]['command']
+                self.assertEqual('--diff' in command, enabled)
+                self.assertEqual('--no-diff' in command, not enabled)
+                if enabled:
+                    self.assertTrue(command[command.index('--diff') + 1].endswith('/nemu.so'))
+
+    def test_original_list_untouched_and_sealed(self):
+        self.cases(3)
+        original = self.filelist.read_bytes()
+        queue = self.queue(total=2)
+        self.assertEqual(len(queue.entries), 2)
+        self.assertEqual((queue.directory / 'filelist.original.txt').read_bytes(), original)
+        self.assertEqual(self.filelist.read_bytes(), original)
+        (queue.directory / 'manifest.txt').write_text('tampered\n')
+        with self.assertRaisesRegex(RuntimeError, 'frozen file changed'):
+            regression.SharedQueue(queue.directory)
+
+    def test_compact_queue_hides_state_and_public_path_remains_usable(self):
+        self.cases(2)
+        self.config['queue']['compact_output'] = True
+        queue = self.queue()
+        public = queue.directory.parent
+        self.assertEqual(queue.directory.name, '.sting')
+        self.assertEqual({path.name for path in public.iterdir()}, {'.sting'})
+        self.assertEqual(regression.SharedQueue(public).entries, queue.entries)
+        self.assertEqual(regression.output_directory(queue.directory), public)
+        self.assertEqual(regression.state_directory(public), queue.directory)
+        owner = dict(session='fixture', hostname='fixture', pid=os.getpid())
+        entry = queue.claim(owner)
+        queue.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
+                                       elapsed_seconds=1, attempts=[], evidence='fixture'))
+        records = list(debug.failure_records(public))
+        self.assertEqual(records[0][0]['id'], entry['id'])
+        self.assertTrue(records[0][1].is_relative_to(queue.directory))
+
+    def test_dated_public_directory_is_shared_by_join_and_status(self):
+        self.cases(2)
+        self.config['queue'].update(compact_output=True, output_name='result20261211-123456-test')
+        queue = self.queue()
+        public = Path(self.config['paths']['results']) / self.config['queue']['output_name']
+        self.assertEqual(queue.directory, public / '.sting')
+        self.assertEqual(regression.queue_directory(self.config, 'different-logical-name'), public)
+        self.assertEqual(regression.SharedQueue(public).entries, queue.entries)
+        for value in ['../escape', '/absolute', '..']:
+            self.config['queue']['output_name'] = value
+            with self.assertRaises(ValueError):
+                regression.queue_directory(self.config, 'test')
+
+    def test_saved_delivery_is_reorganized_without_replay_or_ai(self):
+        self.cases(2)
+        queue = self.queue()
+        public = queue.directory
+        owner = dict(session='fixture', hostname='fixture', pid=os.getpid())
+        groups = []
+        replay_evidence = {}
+        original_waves = []
+        text = ('# Bug 原因（波形和代码证据）\nsting-debug-v1 pending_human_review；'
+                '合成测试，真实因果待确认。\n# 如何修改\n人工复核，未执行修复。')
+        while entry := queue.claim(owner):
+            fingerprint = 'fixture-' + entry['id']
+            record = dict(id=entry['id'], path=entry['path'], status='failed', elapsed_seconds=1,
+                          seed=1, input_sha256=entry['id'], attempts=[], evidence='fixture')
+            queue.finish(entry, owner, record)
+            groups.append(dict(fingerprint=fingerprint, scope='case', diagnosis=text,
+                               evidence_assessment=dict(waveform_inspected=True, matched_source_inspected=True)))
+            wave = self.root / 'scratch' / (entry['id'] + '.vcd')
+            wave.write_bytes(b'synthetic waveform')
+            original_waves.append(wave)
+            replay_evidence[entry['id']] = dict(case_id=entry['id'], input_sha256=entry['id'], seed=1,
+                status='captured', same_difference=True, capture_mode='lightsss',
+                hostname=regression.socket.gethostname(), waveform=dict(path=str(wave), format='vcd',
+                    bytes=wave.stat().st_size, sha256=ai_adapter.digest(wave)))
+        regression.write_json(public / 'diagnosis.json', dict(groups=groups, replay=replay_evidence))
+        frozen = (public / 'config.json').read_bytes()
+        with patch.object(regression, 'diagnose') as ai, patch.object(debug, 'collect') as capture:
+            result = debug.organize(public)
+        ai.assert_not_called()
+        capture.assert_not_called()
+        self.assertEqual({path.name for path in public.iterdir()}, {'README.md', 'failures', '.sting'})
+        self.assertEqual((public / '.sting/config.json').read_bytes(), frozen)
+        self.assertTrue(regression.SharedQueue(public).status()['complete'])
+        self.assertEqual(len(list(debug.failure_records(public))), 2)
+        index = regression.load(result['index'])
+        self.assertTrue(Path(result['root']).is_relative_to(self.root / 'scratch/diagnoses'))
+        for entry in index['entries']:
+            target = public / 'failures' / Path(entry['directory']).name
+            self.assertEqual({path.name for path in target.iterdir()}, {'analysis.md', 'waveform.vcd', 'evidence.json'})
+            self.assertFalse((target / 'waveform.vcd').is_symlink())
+            self.assertEqual((target / 'waveform.vcd').read_bytes(), b'synthetic waveform')
+            self.assertEqual((target / 'analysis.md').read_text(), (Path(entry['directory']) / 'analysis.md').read_text())
+            self.assertTrue(entry['diagnosis_generated'])
+            self.assertNotIn('本例事实（未知字段未提供）', (target / 'analysis.md').read_text())
+        self.assertTrue(all(wave.is_file() for wave in original_waves))
+        previous_root = result['root']
+        result = debug.organize(public)
+        self.assertNotEqual(result['root'], previous_root)
+        self.assertTrue(Path(previous_root).is_dir())
+        self.assertEqual(len(list((public / 'failures').iterdir())), 2)
+
+    def test_organize_refuses_unfinished_queue_and_leaves_metadata_intact(self):
+        self.cases(1)
+        queue = self.queue()
+        regression.write_json(queue.directory / 'diagnosis.json', dict(groups=[]))
+        with self.assertRaisesRegex(RuntimeError, 'unfinished queue'):
+            debug.organize(queue.directory)
+        self.assertFalse((queue.directory / '.sting').exists())
+        self.assertTrue((queue.directory / 'ready.json').is_file())
+
+    def test_queue_diagnosis_groups_failures_and_preserves_frozen_config(self):
+        self.cases(3)
+        queue = self.queue()
+        def failure(config, entry, *arguments):
+            return dict(id=entry['id'], path=entry['path'], status='timeout', elapsed_seconds=1,
+                        attempts=[], evidence='T: 0', fingerprint='same-timeout', category='环境问题')
+        self.assertEqual(self.run_mock(queue, run_case=failure), 1)
+        frozen = (queue.directory / 'config.json').read_bytes()
+        config, groups = regression.diagnosis_groups(queue.directory)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]['members']), 3)
+        self.assertFalse(config['ai']['enabled'])
+        self.assertEqual(regression.diagnose(queue.directory), 0)
+        overrides = copy.deepcopy(self.config)
+        overrides['ai'].update(enabled=True, command=[sys.executable, '-c',
+            "import json,sys; data=json.load(sys.stdin); assert len(data['group']['members']) == 3; "
+            "print('# 错误现象\\n超时。\\n# AI初步推理\\n证据不足。"
+            "\\n# 结合波形的深度分析\\n未提供波形。\\n# 修改建议\\n先抓取调用栈。"
+            "\\n# 其它信息\\nsting-debug-v1 pending_human_review。')"])
+        override_path = self.root / 'diagnosis-config.json'
+        regression.write_json(override_path, overrides)
+        self.assertEqual(regression.diagnose(queue.directory, override_path), 0)
+        report = regression.load(queue.directory / 'diagnosis.json')
+        self.assertTrue(report['enabled'])
+        self.assertEqual(len(report['groups']), 1)
+        self.assertEqual(report['status'], 'pending_human_review')
+        self.assertEqual((queue.directory / 'config.json').read_bytes(), frozen)
+        regression.SharedQueue(queue.directory)
+
+    def test_queue_diagnosis_rejects_pending_or_tampered_queue(self):
+        self.cases(1)
+        queue = self.queue()
+        with self.assertRaisesRegex(RuntimeError, 'pending or unfinished'):
+            regression.diagnose(queue.directory)
+        (queue.directory / 'manifest.txt').write_text('tampered')
+        with self.assertRaisesRegex(RuntimeError, 'frozen file changed'):
+            regression.diagnose(queue.directory)
+
+    def test_partial_diagnosis_ignores_pending_and_interrupted_without_changing_queue(self):
+        self.cases(4)
+        queue = self.queue()
+        def failure(config, entry, *arguments):
+            interrupted = entry['path'] == '0001.elf'
+            return dict(id=entry['id'], path=entry['path'],
+                        status='interrupted' if interrupted else 'failed', elapsed_seconds=1,
+                        attempts=[], evidence='stopped' if interrupted else 'difftest mismatch',
+                        fingerprint='stopped' if interrupted else 'same-bug', category='真实 RTL 问题')
+        self.assertEqual(self.run_mock(queue, number=2, run_case=failure), 1)
+        before = queue.status()
+        frozen = (queue.directory / 'config.json').read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'pending or unfinished'):
+            regression.diagnose(queue.directory)
+        self.assertEqual(regression.diagnose(queue.directory, allow_incomplete=True), 0)
+        report = regression.load(queue.directory / 'diagnosis.partial.json')
+        self.assertEqual(report['mode'], 'partial')
+        self.assertEqual(report['snapshot']['not_finished'], 2)
+        self.assertEqual(report['snapshot']['interrupted_excluded'], 1)
+        self.assertEqual(report['snapshot']['failures_considered'], 1)
+        self.assertFalse(report['snapshot']['complete'])
+        self.assertEqual(len(report['groups']), 1)
+        self.assertEqual(queue.status(), before)
+        self.assertEqual((queue.directory / 'config.json').read_bytes(), frozen)
+        self.assertFalse((queue.directory / 'diagnosis.json').exists())
+        self.assertEqual(self.run_mock(queue, run_case=failure), 1)
+        self.assertEqual(regression.diagnose(queue.directory, allow_incomplete=True), 0)
+        report = regression.load(queue.directory / 'diagnosis.partial.json')
+        self.assertEqual(report['snapshot']['failures_considered'], 3)
+        self.assertTrue(report['snapshot']['complete'])
+        self.assertEqual(len(report['groups']), 1)
+        self.assertEqual(regression.diagnose(queue.directory), 0)
+        self.assertTrue((queue.directory / 'diagnosis.json').exists())
+
+    def test_partial_diagnosis_handles_empty_and_abandoned_claims(self):
+        self.cases(2)
+        queue = self.queue()
+        owner = dict(hostname='test-host', pid=os.getpid(), session='abandoned')
+        queue.claim(owner)
+        before = queue.status()
+        self.assertEqual(regression.diagnose(queue.directory, allow_incomplete=True), 0)
+        report = regression.load(queue.directory / 'diagnosis.partial.json')
+        self.assertEqual(report['groups'], [])
+        self.assertEqual(report['snapshot']['completed'], 0)
+        self.assertEqual(report['snapshot']['not_finished'], 2)
+        self.assertEqual(queue.status(), before)
+
+    def test_partial_diagnosis_rejects_tampering_and_concurrent_diagnosis(self):
+        self.cases(1)
+        queue = self.queue()
+        with ai_adapter.locked(queue.directory / 'diagnosis.lock'):
+            with self.assertRaisesRegex(RuntimeError, 'already being diagnosed'):
+                regression.diagnose(queue.directory, allow_incomplete=True)
+        (queue.directory / 'manifest.txt').write_text('tampered')
+        with self.assertRaisesRegex(RuntimeError, 'frozen file changed'):
+            regression.diagnose(queue.directory, allow_incomplete=True)
+
+    def test_duplicates_and_outside_paths_rejected(self):
+        self.cases(1)
+        self.filelist.write_text('0000.elf\n0000.elf\n')
+        with self.assertRaisesRegex(ValueError, 'duplicate'):
+            self.queue('duplicates')
+        self.filelist.write_text('/tmp/0000.elf\n')
+        with self.assertRaisesRegex(ValueError, 'outside corpus'):
+            self.queue('outside')
+
+    def test_relative_list_and_missing_cases(self):
+        self.cases(1)
+        self.filelist.write_text('0000.elf\n')
+        self.assertEqual(len(self.queue().entries), 1)
+        self.filelist.write_text('missing.elf\n')
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            self.queue('missing')
+
+    def test_cross_process_claims_are_unique(self):
+        self.cases(50)
+        queue = self.queue()
+        context = multiprocessing.get_context('fork')
+        processes = [context.Process(target=claim_worker, args=(str(queue.directory), f'host-{index}'))
+                     for index in range(6)]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(20)
+            self.assertEqual(process.exitcode, 0)
+        records = list(queue.directory.glob('claims/*/*/result.json'))
+        self.assertEqual(len(records), 50)
+        self.assertEqual(len({regression.load(path)['id'] for path in records}), 50)
+        status = queue.status()
+        self.assertTrue(status['complete'])
+        self.assertFalse(status['ok'])
+        self.assertEqual(status['failed'], 50)
+
+    def test_simultaneous_initialization(self):
+        self.cases(5)
+        config = regression.queue_config(self.config, 'random', 3, 1)
+        config['queue']['initialization_timeout_seconds'] = 10
+        context = multiprocessing.get_context('fork')
+        results = context.Queue()
+        processes = [context.Process(target=join_worker, args=(config, results)) for _ in range(4)]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(20)
+            self.assertEqual(process.exitcode, 0)
+        self.assertEqual(len({results.get(timeout=1) for _ in processes}), 1)
+        queue = regression.SharedQueue(self.root / 'results' / 'queue-race')
+        self.assertEqual(len(queue.entries), 3)
+
+    def test_rejoin_checks_config_and_artifacts(self):
+        self.cases(3)
+        queue = self.queue()
+        config = copy.deepcopy(queue.config)
+        config['resources']['max_workers'] = 33
+        self.assertEqual(regression.SharedQueue.join(config, 'test').directory, queue.directory)
+        config['execution']['timeout_seconds'] += 1
+        with self.assertRaisesRegex(RuntimeError, 'settings differ'):
+            regression.SharedQueue.join(config, 'test')
+        self.emulator.write_text('changed')
+        with self.assertRaisesRegex(RuntimeError, 'EMU/NEMU changed'):
+            regression.SharedQueue.join(queue.config, 'test')
+
+    def test_legacy_queue_rejoins_without_deprecated_concurrency_settings(self):
+        self.cases(2)
+        runtime = regression.queue_config(self.config, 'all', 2, 1)
+        old = copy.deepcopy(runtime)
+        old['resources'].update(cpu_fraction=0.5, max_workers=5)
+        old['replay']['max_workers'] = 2
+        queue = regression.SharedQueue.join(old, 'legacy')
+        self.assertEqual(regression.SharedQueue.join(runtime, 'legacy').directory, queue.directory)
+        runtime['execution']['seed'] += 1
+        with self.assertRaisesRegex(RuntimeError, 'settings differ'):
+            regression.SharedQueue.join(runtime, 'legacy')
+
+    def test_abandoned_claim_never_reassigned(self):
+        self.cases(1)
+        queue = self.queue()
+        owner = dict(session='dead', hostname='dead', pid=123)
+        entry = queue.claim(owner)
+        other = regression.SharedQueue(queue.directory)
+        self.assertIsNone(other.claim(dict(session='new', hostname='new', pid=124)))
+        self.assertEqual(queue.status()['unfinished'], 1)
+        self.assertFalse(queue.status()['ok'])
+        with self.assertRaisesRegex(RuntimeError, 'ownership'):
+            queue.finish(entry, dict(session='new'), dict(id=entry['id'], path=entry['path']))
+
+    def test_partial_claim_publication_and_stuck_initialization(self):
+        self.cases(1)
+        queue = self.queue()
+        entry = queue.entries[0]
+        destination = queue.directory / 'claims' / entry['id'][:2] / entry['id']
+        destination.mkdir(parents=True)
+        self.assertIsNone(queue.claim(dict(session='other')))
+        self.assertEqual(queue.status()['unfinished'], 1)
+        stuck = self.root / 'results' / 'queue-stuck'
+        (stuck / 'initializing').mkdir(parents=True)
+        with self.assertRaisesRegex(RuntimeError, 'no automatic takeover'):
+            regression.SharedQueue.join(queue.config, 'stuck')
+
+    def test_bounded_run_then_drain_without_repeats(self):
+        self.cases(4)
+        queue = self.queue()
+        self.assertEqual(self.run_mock(queue, number=2), 0)
+        self.assertEqual(queue.status()['passed'], 2)
+        self.assertEqual(queue.status()['pending'], 2)
+        self.assertEqual(regression.progress_counts(queue.directory), (4, 2, 0))
+        self.assertEqual(self.run_mock(regression.SharedQueue(queue.directory)), 0)
+        self.assertEqual(regression.progress_counts(queue.directory), (4, 4, 0))
+        status = queue.status()
+        self.assertTrue(status['ok'])
+        self.assertEqual(status['total_instructions'], 492)
+        self.assertGreater(status['instructions_per_slot_second'], 0)
+        self.assertFalse(status['extrapolation_eligible'])
+        self.assertEqual(self.run_mock(regression.SharedQueue(queue.directory)), 0)
+        self.assertEqual(len(list(queue.directory.glob('claims/*/*/result.json'))), 4)
+        self.assertFalse(list((self.root / 'scratch').rglob('*.elf')))
+        self.assertFalse(list((self.root / 'scratch').rglob('emu')))
+
+    def test_queue_can_fill_more_than_ten_cores_and_honors_local_case_count(self):
+        self.cases(20)
+        self.config['resources']['max_workers'] = 5  # Legacy setting has no effect.
+        queue = self.queue()
+        slots = [dict(self.slot, cpu=i, core=str(i)) for i in range(16)]
+        barrier = threading.Barrier(len(slots))
+        def run(config, entry, slot, scratch, run_id):
+            barrier.wait(timeout=5)
+            attempt = dict(returncode=0, evidence='HIT GOOD TRAP', instructions=123,
+                           log_path=str(self.root / 'cleaned.log'))
+            return dict(id=entry['id'], path=entry['path'], status='pass', attempts=[attempt], elapsed_seconds=1)
+        with patch.object(regression, 'admit', return_value=dict(slots=slots)) as admit, \
+                patch.object(regression, 'run_case', side_effect=run):
+            self.assertEqual(regression.run_queue(queue, queue.config, 16), 0)
+        self.assertEqual(admit.call_args.kwargs['requested'], 16)
+        complete = regression.load(next(queue.directory.glob('sessions/*/complete.json')))
+        self.assertEqual(complete['peak_active'], 16)
+        self.assertEqual(queue.status()['pending'], 4)
+
+    def test_queue_limits_in_flight_work_without_limiting_total_cases(self):
+        self.cases(6)
+        queue = self.queue()
+        barrier = threading.Barrier(2)
+        def admit(config, active, requested):
+            self.assertLessEqual(requested + len(active), 2)
+            return dict(slots=[dict(self.slot, cpu=i) for i in range(requested)])
+        def run(config, entry, slot, scratch, run_id):
+            barrier.wait(timeout=5)
+            return dict(id=entry['id'], path=entry['path'], status='pass', attempts=[], elapsed_seconds=1)
+        with patch.object(regression, 'admit', side_effect=admit), \
+                patch.object(regression, 'run_case', side_effect=run):
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, slots=2), 0)
+        complete = regression.load(next(queue.directory.glob('sessions/*/complete.json')))
+        self.assertEqual((complete['slots'], complete['peak_active'], complete['completed']), (2, 2, 6))
+
+    def test_failed_case_terminal_not_silently_retried(self):
+        self.cases(1)
+        queue = self.queue()
+        def failure(config, entry, slot, scratch, run_id):
+            return dict(id=entry['id'], path=entry['path'], status='failed', attempts=[], elapsed_seconds=1)
+        self.assertEqual(self.run_mock(queue, run_case=failure), 1)
+        self.assertEqual(queue.status()['failed'], 1)
+        self.assertEqual(self.run_mock(regression.SharedQueue(queue.directory)), 0)
+        self.assertFalse(queue.status()['ok'])
+
+    def test_failure_limit_stops_claims_and_drains_existing_work(self):
+        self.cases(5)
+        self.config['queue']['stop_after_failures'] = 1
+        queue = self.queue()
+        other = regression.SharedQueue(queue.directory)
+        owner = dict(session='threshold', hostname='test', pid=os.getpid())
+        first = queue.claim(owner)
+        active = other.claim(owner)
+        def result(entry):
+            return dict(id=entry['id'], path=entry['path'], status='failed', elapsed_seconds=1, attempts=[])
+        queue.finish(first, owner, result(first))
+        self.assertTrue(other.stopped())
+        self.assertIsNone(other.claim(owner))
+        self.assertFalse(other.status()['diagnosis_ready'])
+        self.assertFalse(regression.STOP.is_set())
+        other.finish(active, owner, result(active))
+        status = queue.status()
+        self.assertTrue(status['diagnosis_ready'])
+        self.assertFalse(status['complete'])
+        self.assertEqual((status['failed'], status['pending'], status['unfinished']), (2, 3, 0))
+        self.assertFalse(regression.SharedQueue(queue.directory).pending_hint())
+
+    def test_failure_limit_run_stops_without_user_interrupt(self):
+        self.cases(5)
+        self.config['queue']['stop_after_failures'] = 2
+        queue = self.queue()
+        def failure(config, entry, *arguments):
+            return dict(id=entry['id'], path=entry['path'], status='timeout', elapsed_seconds=1, attempts=[])
+        self.assertEqual(self.run_mock(queue, run_case=failure), 1)
+        self.assertEqual(queue.status()['failed'], 2)
+        self.assertEqual(queue.status()['pending'], 3)
+        self.assertFalse(regression.STOP.is_set())
+
+    def test_failure_limit_excludes_manual_interruptions(self):
+        self.cases(2)
+        self.config['queue']['stop_after_failures'] = 1
+        queue = self.queue()
+        owner = dict(session='interrupted', hostname='test', pid=os.getpid())
+        entry = queue.claim(owner)
+        queue.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='interrupted',
+                                       elapsed_seconds=1, attempts=[]))
+        self.assertFalse(queue.stopped())
+        self.assertIsNotNone(queue.claim(owner))
+
+    def test_failure_limit_is_global_across_processes(self):
+        self.cases(30)
+        self.config['queue']['stop_after_failures'] = 3
+        queue = self.queue()
+        context = multiprocessing.get_context('fork')
+        workers = [context.Process(target=claim_worker, args=(str(queue.directory), f'limit-{index}'))
+                   for index in range(4)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(20)
+            self.assertEqual(worker.exitcode, 0)
+        status = queue.status()
+        self.assertTrue(status['diagnosis_ready'])
+        self.assertGreaterEqual(status['failed'], 3)
+        self.assertLessEqual(status['failed'], 6)
+        self.assertGreater(status['pending'], 0)
+
+    def test_failure_limit_validation(self):
+        for limit in [-1, True, '5', 1.5]:
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                regression.failure_limit(dict(queue=dict(stop_after_failures=limit)))
+
+    def test_no_claim_when_admission_or_disk_refuses(self):
+        self.cases(1)
+        queue = self.queue()
+        with patch.object(regression, 'admit', side_effect=RuntimeError('busy')):
+            with self.assertRaisesRegex(RuntimeError, 'admission timed out'):
+                regression.run_queue(queue, queue.config, 1)
+        self.assertEqual(queue.status()['pending'], 1)
+        self.assertEqual(queue.status()['unfinished'], 0)
+        with patch.object(regression.DiskBudget, 'capacity', return_value=0):
+            with self.assertRaisesRegex(RuntimeError, 'admission timed out'):
+                regression.run_queue(queue, queue.config, 1)
+        self.assertEqual(queue.status()['pending'], 1)
+
+    def test_stop_does_not_claim_pending_cases(self):
+        self.cases(2)
+        queue = self.queue()
+        regression.STOP.set()
+        self.assertEqual(self.run_mock(queue), 1)
+        self.assertEqual(queue.status()['pending'], 2)
+
+    def test_cli_accepts_double_zero_and_rejects_invalid_numbers(self):
+        self.assertEqual(regression.nonnegative('00'), 0)
+        for value in ['-1', 'bad']:
+            completed = subprocess.run([sys.executable, str(ROOT / 'regression.py'), 'start', '--num=' + value],
+                                       capture_output=True, text=True)
+            self.assertEqual(completed.returncode, 2)
+        completed = subprocess.run([sys.executable, str(ROOT / 'regression.py'), 'start', '--help'],
+                                   capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0)
+        self.assertIn('--slots', completed.stdout)
+        self.assertIn('--replay-slots', completed.stdout)
+
+    def test_dispatch_autodetects_host_without_worker_limit(self):
+        self.cases(2)
+        config_path = self.root / 'config.json'
+        regression.write_json(config_path, self.config)
+        arguments = type('Arguments', (), dict(command='start', config=str(config_path), queue='auto',
+                                              selection='all', total=2, selection_seed=1, num=1))()
+        with patch.object(regression, 'queue_preflight'), patch.object(regression, 'run_queue', return_value=0) as runner, \
+                patch.object(regression.socket, 'gethostname', return_value='node099.example'):
+            self.assertEqual(regression.dispatch_queue(arguments), 0)
+        runtime = runner.call_args.args[1]
+        self.assertEqual(runtime['servers'][0]['name'], 'node099.example')
+        self.assertNotIn('max_workers', runtime['resources'])
+        self.assertEqual(runner.call_args.args[2:], (1,))
+        self.assertEqual(runner.call_args.kwargs['slots'], 0)
+
+    def test_join_can_inherit_selection_but_not_override_explicit_settings(self):
+        self.cases(4)
+        queue = self.queue(total=2)
+        config = regression.queue_config(self.config, 'all', 0, 1)
+        joined = regression.SharedQueue.join(config, 'test', inherit_selection=['limit'])
+        self.assertEqual(len(joined.entries), 2)
+        with self.assertRaisesRegex(RuntimeError, 'settings differ'):
+            regression.SharedQueue.join(config, 'test')
+
+    def automatic_queue(self):
+        self.cases(1)
+        self.config['ai'].update(enabled=True, auto_diagnose=True, controller_hostname='node038.example',
+                                 queue_wait_timeout_seconds=1)
+        return self.queue()
+
+    def test_failure_limit_automatically_diagnoses_partial_queue_once(self):
+        self.cases(3)
+        self.config['queue']['stop_after_failures'] = 1
+        self.config['ai'].update(enabled=True, auto_diagnose=True, controller_hostname='node038.example')
+        queue = self.queue()
+        def failure(config, entry, *arguments):
+            return dict(id=entry['id'], path=entry['path'], status='failed', elapsed_seconds=1, attempts=[])
+        self.assertEqual(self.run_mock(queue, run_case=failure), 1)
+        with patch.object(regression, 'diagnose', return_value=0) as diagnose:
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 0)
+            diagnose.assert_called_once_with(queue.directory, allow_incomplete=True, replay_slots=0)
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 0)
+            diagnose.assert_called_once()
+        state = regression.load(queue.directory / 'auto-diagnosis.json')
+        self.assertEqual(state['status'], 'completed')
+        self.assertTrue(state['report'].endswith('diagnosis.partial.json'))
+        self.assertFalse(queue.status()['complete'])
+
+    def test_auto_diagnosis_waits_for_global_completion_and_runs_once(self):
+        queue = self.automatic_queue()
+        with patch.object(queue, 'status', side_effect=[dict(complete=False), dict(complete=True)]), \
+                patch.object(regression.time, 'sleep') as sleeper, \
+                patch.object(regression, 'diagnose', return_value=0) as diagnosis:
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example', replay_slots=12), 0)
+            sleeper.assert_called_once()
+            diagnosis.assert_called_once_with(queue.directory, allow_incomplete=False, replay_slots=12)
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 0)
+            diagnosis.assert_called_once()
+        state = regression.load(queue.directory / 'auto-diagnosis.json')
+        self.assertEqual(state['status'], 'completed')
+        self.assertTrue((queue.directory / 'auto-diagnosis.complete.json').exists())
+
+    def test_other_servers_never_start_ai(self):
+        queue = self.automatic_queue()
+        with patch.object(queue, 'status') as status, patch.object(regression, 'diagnose') as diagnosis:
+            self.assertEqual(regression.auto_diagnose(queue, 'node039.example'), 0)
+            status.assert_not_called()
+            diagnosis.assert_not_called()
+
+    def test_auto_diagnosis_wait_timeout_is_visible(self):
+        queue = self.automatic_queue()
+        with patch.object(queue, 'status', return_value=dict(complete=False)), \
+                patch.object(regression.time, 'monotonic', side_effect=[0, 2]), \
+                patch.object(regression, 'diagnose') as diagnosis:
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 1)
+            diagnosis.assert_not_called()
+        state = regression.load(queue.directory / 'auto-diagnosis.json')
+        self.assertEqual(state['status'], 'failed')
+        self.assertIn('timed out', state['error'])
+
+    def test_interrupted_controller_does_not_diagnose(self):
+        queue = self.automatic_queue()
+        regression.STOP.set()
+        with patch.object(regression, 'diagnose') as diagnosis:
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 1)
+            diagnosis.assert_not_called()
+        self.assertEqual(regression.load(queue.directory / 'auto-diagnosis.json')['status'], 'interrupted')
+
+    def test_failed_ai_has_no_success_marker(self):
+        queue = self.automatic_queue()
+        with patch.object(queue, 'status', return_value=dict(complete=True)), \
+                patch.object(regression, 'diagnose', return_value=1):
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 1)
+        self.assertEqual(regression.load(queue.directory / 'auto-diagnosis.json')['status'], 'failed')
+        self.assertFalse((queue.directory / 'auto-diagnosis.complete.json').exists())
+
+    def test_missing_evidence_after_ai_response_is_incomplete_not_interface_failure(self):
+        queue = self.automatic_queue()
+        regression.write_json(queue.directory / 'diagnosis.json',
+                              dict(groups=[dict(status='pending_human_review')], delivery=dict(complete=False)))
+        with patch.object(queue, 'status', return_value=dict(complete=True)), \
+                patch.object(regression, 'diagnose', return_value=1):
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 1)
+        self.assertEqual(regression.load(queue.directory / 'auto-diagnosis.json')['status'], 'incomplete')
+        self.assertFalse((queue.directory / 'auto-diagnosis.complete.json').exists())
+
+    def test_dispatch_diagnoses_even_when_simulation_failed(self):
+        self.cases(1)
+        self.config['ai'].update(enabled=True, auto_diagnose=True, controller_hostname='node038.example')
+        config_path = self.root / 'config.json'
+        regression.write_json(config_path, self.config)
+        arguments = type('Arguments', (), dict(command='start', config=str(config_path), queue='auto-failed',
+                                              selection='all', total=1, selection_seed=1, num=1))()
+        with patch.object(regression, 'queue_preflight'), patch.object(regression, 'run_queue', return_value=1), \
+                patch.object(regression, 'auto_diagnose', return_value=0) as diagnosis, \
+                patch.object(regression.socket, 'gethostname', return_value='node038.example'), \
+                patch.dict(os.environ, SUB2API_API_KEY='unit-test-secret'):
+            self.assertEqual(regression.dispatch_queue(arguments), 1)
+            diagnosis.assert_called_once()
+
+    def test_controller_requires_key_before_start(self):
+        self.cases(1)
+        self.config['ai'].update(enabled=True, auto_diagnose=True, controller_hostname='node038.example')
+        config_path = self.root / 'config.json'
+        regression.write_json(config_path, self.config)
+        arguments = type('Arguments', (), dict(command='start', config=str(config_path), queue='no-key',
+                                              selection='all', total=1, selection_seed=1, num=1))()
+        with patch.object(regression, 'queue_preflight') as preflight, patch.object(regression, 'run_queue') as runner, \
+                patch.object(regression.socket, 'gethostname', return_value='node038.example'), \
+                patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, 'exported API key'):
+                regression.dispatch_queue(arguments)
+            preflight.assert_not_called()
+            runner.assert_not_called()
+
+    def test_controller_preserves_failures_from_other_hosts(self):
+        self.cases(1)
+        self.config['ai'].update(enabled=True, auto_diagnose=True, controller_hostname='node038.example')
+        config_path = self.root / 'config.json'
+        regression.write_json(config_path, self.config)
+        arguments = type('Arguments', (), dict(command='start', config=str(config_path), queue='other-host-failed',
+                                              selection='all', total=1, selection_seed=1, num=1))()
+        with patch.object(regression, 'queue_preflight'), patch.object(regression, 'run_queue', return_value=0), \
+                patch.object(regression, 'auto_diagnose', return_value=0), \
+                patch.object(regression.SharedQueue, 'status', return_value=dict(complete=True, ok=False)), \
+                patch.object(regression.socket, 'gethostname', return_value='node038.example'), \
+                patch.dict(os.environ, SUB2API_API_KEY='unit-test-secret'):
+            self.assertEqual(regression.dispatch_queue(arguments), 1)
+
+    def test_status_rejects_changed_input(self):
+        self.cases(1)
+        queue = self.queue()
+        (self.corpus / '0000.elf').write_bytes(b'changed')
+        with self.assertRaises(Exception):
+            queue.status()
+
+
+if __name__ == '__main__':
+    unittest.main()
