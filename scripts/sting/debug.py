@@ -3283,6 +3283,77 @@ def toolchain(backend=None):
                 cpu=[line for line in cpu if line.startswith(('model name', 'flags'))])
 
 
+# NEMU's Makefiles clone these repositories at parse time, even for defconfig.
+# Match their file checks and pin the nested nanopb gitlink as well.
+NEMU_RESOURCES = {
+    'OpenXiangShan/LibCheckpoint': ('resource/LibCheckpoint', 'src/checkpoint.proto'),
+    'nanopb/nanopb': ('resource/LibCheckpoint/resource/nanopb', 'pb_common.c'),
+    'OpenXiangShan/LibCheckpointAlpha': ('resource/gcpt_restore', 'src/restore_rom_addr.h'),
+    'ucb-bar/berkeley-softfloat-3': ('resource/softfloat/repo', 'COPYING.txt'),
+}
+
+
+def nemu_pins(settings):
+    pins = settings['nemu_dependencies']
+    if not isinstance(pins, dict) or pins.keys() != NEMU_RESOURCES.keys():
+        raise ValueError('ci.nemu_dependencies must pin all NEMU resources')
+    return {repo: revision(pins[repo]) for repo in NEMU_RESOURCES}
+
+
+def nemu_objects(cache, pins, seed, packs=None):
+    """Populate mirrors from the local NEMU, older builds, packs or GitHub."""
+    def seeds(relative):
+        # Older builds may contain shallow clones ignored by the parent repository.
+        yield seed / relative
+        yield from (cache / 'builds').glob('*/NEMU/' + relative)
+
+    mirrors = {}
+    for repo, pin in pins.items():
+        relative, marker = NEMU_RESOURCES[repo]
+        print(f'[source] NEMU {repo}@{pin[:10]}', flush=True)
+        mirror = git_objects(cache, repo, pin, seeds(relative), offline=True)
+        if not mirror:
+            if packs is None:
+                mirror = git_objects(cache, repo, pin, [])
+            else:
+                pack = packs / (pin + '.pack')
+                if not pack.is_file():
+                    continue
+                mirror = import_pack(cache, repo, pin, pack)
+                if not mirror:
+                    raise ValueError(f'failed to import {repo}@{pin}')
+        git(mirror, 'cat-file', '-e', f'{pin}:{marker}')
+        if repo == 'OpenXiangShan/LibCheckpoint':
+            expected = ('resource/nanopb', 'nanopb/nanopb', pins['nanopb/nanopb'])
+            if list(submodule_pins(mirror, pin)) != [expected]:
+                raise ValueError('LibCheckpoint nanopb gitlink differs from ci.nemu_dependencies')
+        mirrors[repo] = mirror
+    return mirrors
+
+
+def verify_nemu_dependencies(path, pins):
+    for repo, pin in pins.items():
+        relative, marker = NEMU_RESOURCES[repo]
+        dest = path / relative
+        if (dest.resolve() != dest or not (dest / '.git').exists() or
+                git(dest, 'rev-parse', 'HEAD') != pin or not (dest / marker).is_file()):
+            raise ValueError(f'invalid NEMU dependency: {repo}@{pin}')
+        git(dest, 'diff', '--quiet', 'HEAD', '--ignore-submodules=untracked')
+
+
+def prepare_nemu_dependencies(cache, path, pins, seed):
+    mirrors = nemu_objects(cache, pins, seed)
+    for repo, mirror in mirrors.items():
+        if repo == 'nanopb/nanopb':
+            continue  # checkout_tree materializes LibCheckpoint's pinned gitlink.
+        relative, _ = NEMU_RESOURCES[repo]
+        dest = path / relative
+        if dest.resolve() != dest or dest.exists():
+            raise ValueError(f'unexpected NEMU dependency path: {dest}')
+        checkout_tree(cache, mirror, pins[repo], dest, seed / relative)
+    verify_nemu_dependencies(path, pins)
+
+
 def cached_component(cache, inputs, settings, arguments):
     key = cache_key(inputs)
     name = inputs['component']
@@ -3307,6 +3378,7 @@ def cached_component(cache, inputs, settings, arguments):
             if (identity['commit'] != inputs['commit'] or
                     regression.digest(path / 'build/riscv64-nemu-interpreter-so') != identity['sha256']):
                 raise ValueError('cached NEMU changed')
+            verify_nemu_dependencies(path, inputs['dependencies'])
             verify_reference_sources(identity)
         else:
             config = runtime_config(settings, bundle, identity['commit'], arguments)
@@ -3347,6 +3419,9 @@ def native_make(settings, root, arguments, component):
             environment[key] = str(root / project)
     jobs = f'-j{settings["compiler_jobs"]}'
     if component == 'NEMU':
+        if getattr(arguments, 'nemu_sha', None):
+            # A pinned build must never silently clone a moving upstream HEAD.
+            environment['GIT_ALLOW_PROTOCOL'] = 'file'
         commands = [['make', settings['nemu_config']], ['make', jobs]]
     else:
         gsim = arguments.backend == 'gsim'
@@ -3369,8 +3444,14 @@ def build_component(cache, inputs, settings, arguments, objects, commit, seed):
     identity = dict(inputs=inputs, commit=commit, submodules=git(path, 'submodule', 'status', '--recursive'),
                     framework_commit=git(ROOT, 'rev-parse', 'HEAD'))
     if name == 'NEMU':
+        pins = inputs['dependencies']
+        prepare_nemu_dependencies(cache, path, pins, seed)
         identity['sources'] = tracked_sources(path)
+        for repo in pins:
+            if repo != 'nanopb/nanopb':
+                identity['sources'].update(tracked_sources(path / NEMU_RESOURCES[repo][0]))
         native_make(settings, bundle, arguments, name)
+        verify_nemu_dependencies(path, pins)
         verify_reference_sources(identity)
         binary = path / 'build/riscv64-nemu-interpreter-so'
         if not binary.stat().st_size:
@@ -3398,8 +3479,8 @@ def prepare_cached_build(settings, arguments, cache, root):
     seed = Path(os.environ.get('STING_SOURCE_SEED', '~/xs-env')).expanduser().resolve()
     repo = os.environ['GITHUB_REPOSITORY']
     dut = git_objects(cache, repo, dut_sha, [seed / 'XiangShan-CI', seed / 'XiangShan', ROOT])
-    nemu = dict(schema=1, component='NEMU', repository=settings['nemu_repository'], commit=nemu_sha,
-                config=settings['nemu_config'], toolchain=toolchain())
+    nemu = dict(schema=2, component='NEMU', repository=settings['nemu_repository'], commit=nemu_sha,
+                config=settings['nemu_config'], dependencies=nemu_pins(settings), toolchain=toolchain())
     emu = dict(schema=1, component='XiangShan', repo=repo, tree=dut_inputs(dut, dut_sha),
                backend=arguments.backend, config=arguments.xs_config, trace=arguments.trace,
                threads=1 if arguments.backend == 'gsim' else arguments.threads, toolchain=toolchain(arguments.backend))
@@ -3426,6 +3507,7 @@ def prepare_cached_build(settings, arguments, cache, root):
     snapshot = regression.load(profile['source_manifest'])
     snapshot['sources'].update(library['sources'])
     snapshot['nemu_commit'] = nemu_sha
+    snapshot['nemu_dependencies'] = nemu['dependencies']
     snapshot['nemu_sha256'] = library['sha256']
     manifest = root / 'profile.sources.json'
     regression.write_json(manifest, snapshot)
@@ -3434,7 +3516,7 @@ def prepare_cached_build(settings, arguments, cache, root):
     return dict(requested_dut_commit=dut_sha, dut_commit=xs['commit'], nemu_commit=nemu_sha,
                 dut_submodules=xs['submodules'], nemu_submodules=library['submodules'],
                 nemu_config=settings['nemu_config'], cache_key=cache_key(emu), cache_hit=bool(model),
-                nemu_cache_key=cache_key(nemu), nemu_cache_hit=bool(reference),
+                nemu_dependencies=nemu['dependencies'], nemu_cache_key=cache_key(nemu), nemu_cache_hit=bool(reference),
                 build_framework_commit=xs['framework_commit'], nemu_sha256=library['sha256'])
 
 
@@ -3516,7 +3598,8 @@ def prefill(arguments):
     if not source.is_dir():
         raise ValueError('expected a checkout or a pack directory')
     commit = arguments.dut_sha or git(ROOT, 'rev-parse', 'HEAD')
-    cache = shared_cache(regression.runner_config(DEPLOYMENT)['ci'], arguments.repository)
+    settings = regression.runner_config(DEPLOYMENT)['ci']
+    cache = shared_cache(settings, arguments.repository)
     loaded, missing = set(), {}
 
     def visit(parent, sha, base, depth=0):
@@ -3540,9 +3623,20 @@ def prefill(arguments):
 
     with cache_writer(cache):
         visit(ROOT, revision(commit), source)
+        if getattr(arguments, 'with_nemu', False):
+            pins = nemu_pins(settings)
+            seed = Path(os.environ.get('STING_SOURCE_SEED', '~/xs-env')).expanduser().resolve() / 'NEMU'
+            mirrors = nemu_objects(cache, pins, seed, packs=source)
+            for repo, pin in pins.items():
+                key = (repo.lower(), pin)
+                if repo in mirrors:
+                    loaded.add(key)
+                    missing.pop(key, None)
+                else:
+                    missing[key] = (repo, pin)
     for repo, pin in sorted(missing.values()):
         print(f'[missing] {repo}@{pin}')
-    print(f'子模块版本已就绪 {len(loaded)}，缺失 {len(missing)}，DUT {commit}')
+    print(f'依赖版本已就绪 {len(loaded)}，缺失 {len(missing)}，DUT {commit}')
     if missing and arguments.download_script:
         write_downloader(arguments.download_script, missing.values())
         print(f'下载脚本已生成 {arguments.download_script}')
@@ -3713,6 +3807,7 @@ def ci_arguments(parser):
     prefill_parser.add_argument('--repository', required=True, help='GitHub owner/repository of the CI workflow')
     prefill_parser.add_argument('--source', type=Path, required=True, help='local checkout or downloaded packs')
     prefill_parser.add_argument('--dut-sha', help='full local DUT commit, defaults to HEAD')
+    prefill_parser.add_argument('--with-nemu', action='store_true', help='also import pinned NEMU build dependencies')
     prefill_parser.add_argument('--download-script', type=Path, help='write a new Bash script for missing pins')
     commands.add_parser('log').add_argument('stage', choices=[
         'readiness', 'build', 'worker', 'diagnose', 'publish', 'targeted', 'plan', 'run', 'finalize'])

@@ -307,9 +307,16 @@ class CIPipelineTests(unittest.TestCase):
         check('源码准备  Git org/module')
         check('[retry]')
         debug.build_phase(self.arguments, '编译', 'EMU')
+        log.write_text('[time][checkout][host] build ready @abc\n[time][build][host] [phase] 编译 EMU\n')
+        check('编译  EMU')
         log.write_text('x' * 100000 + '\n[time][build][host] Compiling file.cpp\n')
         check('编译  EMU')
         check('Compiling file.cpp')
+        log.write_text('[time][build][host] fatal: clone failed\n'
+                       '[time][build][host] fp.h:4:10: fatal error: softfloat.h: No such file\n'
+                       '[time][build][host] STING debug error: exit 2\n')
+        check('fatal error: softfloat.h', 1)
+        log.write_text('')
         debug.build_phase(self.arguments, '测试准备', '生成测试清单')
         check('测试准备')
         regression.write_json(build.parent / 'ready.json', dict(total=2))
@@ -771,6 +778,48 @@ exec git -C "$4" fetch -q --depth=1 "$PWD/seed/XiangShan-CI" "$GITHUB_SHA"
             self.assertEqual((dest / 'sub/nested/file').read_text(), 'pinned')
             self.assertEqual((sub / '.gitmodules').read_text(), 'dirty')
 
+    def seed_nemu_resources(self, nemu):
+        pins = self.settings['nemu_dependencies']
+        for repo, (relative, marker) in debug.NEMU_RESOURCES.items():
+            path = nemu / relative
+            (path / marker).parent.mkdir(parents=True, exist_ok=True)
+            pins[repo] = self.commit(path, marker, 'pinned')
+        lib = nemu / 'resource/LibCheckpoint'
+        debug.git(lib, 'update-index', '--add', '--cacheinfo',
+                  '160000,' + pins['nanopb/nanopb'] + ',resource/nanopb')
+        pins['OpenXiangShan/LibCheckpoint'] = self.commit(
+            lib, '.gitmodules', '[submodule "nanopb"]\n path = resource/nanopb\n'
+            ' url = https://github.com/nanopb/nanopb.git\n')
+        return pins
+
+    def test_prefill_nemu_resources_from_history_and_detect_bad_pin(self):
+        dut = self.root / 'dut'
+        self.commit(dut, 'Top.scala', 'test')
+        args = argparse.Namespace(source=dut, repository='example/xs', dut_sha=None,
+                                  download_script=None, with_nemu=True)
+        cache = debug.shared_cache(self.settings, args.repository)
+        old = cache / 'builds/previous/NEMU'
+        pins = self.seed_nemu_resources(old)
+        seed = self.root / 'empty'
+        with patch.dict(os.environ, GIT_ALLOW_PROTOCOL='file', STING_SOURCE_SEED=str(seed)), \
+                patch.object(debug, 'ROOT', dut), \
+                patch.object(regression, 'runner_config', return_value=dict(ci=self.settings)), \
+                patch.object(debug, 'remote_git', side_effect=AssertionError('unexpected network')):
+            (old / 'resource/softfloat/repo/COPYING.txt').write_text('dirty')
+            self.assertEqual(debug.prefill(args), 0)
+            old.rename(self.root / 'removed')
+            dest = self.root / 'new'
+            debug.prepare_nemu_dependencies(cache, dest, pins, seed)
+            self.assertEqual((dest / 'resource/softfloat/repo/COPYING.txt').read_text(), 'pinned')
+            self.assertEqual((dest / 'resource/LibCheckpoint/resource/nanopb/pb_common.c').read_text(), 'pinned')
+            bad = {**pins, 'nanopb/nanopb': 'a' * 40}
+            with self.assertRaisesRegex(ValueError, 'gitlink'):
+                debug.nemu_objects(cache, bad, seed)
+            pins['ucb-bar/berkeley-softfloat-3'] = 'b' * 40
+            args.download_script = self.root / 'download.sh'
+            self.assertEqual(debug.prefill(args), 1)
+            self.assertIn('berkeley-softfloat-3.git ' + 'b' * 40, args.download_script.read_text())
+
     def test_cache_build_reuse_invalidation_and_isolated_runs(self):
         # Real Git repositories, Makefiles, checksums, queue creation and profile
         # validation. Only the simulator and its thread detection are fixtures.
@@ -794,6 +843,7 @@ all:
 riscv64-xs-ref_defconfig:
 	@true
 """)
+        pins = self.seed_nemu_resources(nemu)
         corpus = self.root / 'corpus'
         corpus.mkdir()
         (corpus / 'filelist.txt').write_text('one.elf\ntwo.elf\n')
@@ -863,6 +913,17 @@ riscv64-xs-ref_defconfig:
             last = run(15)
             self.assertFalse(last['nemu_cache_hit'])
             self.assertTrue(last['cache_hit'])
+            self.assertEqual(last['nemu_dependencies'], pins)
+            softfloat = nemu / 'resource/softfloat/repo'
+            pins['ucb-bar/berkeley-softfloat-3'] = self.commit(softfloat, 'COPYING.txt', 'updated')
+            changed = run(16)
+            self.assertTrue(changed['cache_hit'])
+            self.assertFalse(changed['nemu_cache_hit'])
+            self.assertNotEqual(last['nemu_cache_key'], changed['nemu_cache_key'])
+            self.assertEqual(regression.load(Path(args.root) / 'profile.sources.json')['nemu_dependencies'], pins)
+            self.assertTrue(run(17)['nemu_cache_hit'])
+            (Path(args.root) / 'NEMU/resource/gcpt_restore/src/restore_rom_addr.h').write_text('changed')
+            self.assertFalse(run(18)['nemu_cache_hit'])
 
     def test_cache_writer_excludes_concurrent_clients_and_releases_on_failure(self):
         with self.assertRaisesRegex(RuntimeError, 'busy'):

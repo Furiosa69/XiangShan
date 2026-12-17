@@ -88,6 +88,12 @@
     "nemu_repository": "OpenXiangShan/NEMU",
     "nemu_ref": "master",
     "nemu_config": "riscv64-xs-ref_defconfig",
+    "nemu_dependencies": {
+      "OpenXiangShan/LibCheckpoint": "1d8905cc2803c242ef257569128c2e68bf4272aa",
+      "nanopb/nanopb": "671672b4d7994a9b07a307ae654885c7202ae886",
+      "OpenXiangShan/LibCheckpointAlpha": "5169da768d18f4682a489eaabe7c071df6d6ef88",
+      "ucb-bar/berkeley-softfloat-3": "7ba7965422693f5f45b41378481f25916673d3b1"
+    },
     "compiler_jobs": 8
   },
   "fault_injection_profile": {

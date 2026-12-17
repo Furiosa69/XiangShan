@@ -2859,7 +2859,7 @@ def ci_progress(directory):
             job, _, action = message.partition(' ')
             # The report job also checks out the framework after a failure.
             # Preserve the original stage and error across that checkout.
-            if not failure and (job != 'report' or action.startswith('failed ')):
+            if not state and not failure and (job != 'report' or action.startswith('failed ')):
                 phase, detail = 'CI 脚本准备', message
                 if action.startswith('failed '):
                     failure = action[7:]
@@ -2871,7 +2871,9 @@ def ci_progress(directory):
                 result = message.split()[-1]
         if message.startswith(('STING debug error:', 'STING error:')):
             failure = message
-        if message.startswith(('error: RPC failed', 'fatal:', 'make: ***')):
+        if ': fatal error:' in message and ': fatal error:' not in reason:
+            reason = message
+        elif message.startswith(('error: RPC failed', 'fatal:', 'make: ***')):
             reason = reason or message
         if message.startswith('[phase] '):
             module = reason = source = ''
@@ -2909,7 +2911,7 @@ def ci_progress(directory):
         return 1
     elapsed = f"  已用时={max(0, int(time.time() - state['started']))}s" if 'started' in state else ''
     print(f'阶段={phase}  {detail}{elapsed}')
-    if last and not last.startswith(('[phase]', '[source]', '[cache] Git ')) and detail not in last:
+    if last and not last.startswith(('[phase]', '[source]', '[cache] Git ')):
         print(f'最近输出={last[:200]}')
     return 0
 
