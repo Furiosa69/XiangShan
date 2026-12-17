@@ -3013,8 +3013,37 @@ def bind_sources(root):
     ai_adapter.SOURCE_ROOTS = [dut, nemu]
 
 
-def git(path, *arguments):
-    return subprocess.check_output(['git', '-C', str(path), *arguments], text=True).strip()
+def git(path, *arguments, **options):
+    return subprocess.check_output(['git', '-C', str(path), *arguments], text=True, **options).strip()
+
+
+# Retry only transport errors. A bad ref, missing credentials or a local
+# filesystem failure needs intervention, even when Git returns the same 128.
+TRANSIENT_GIT = re.compile(
+    r'curl (?:5|6|7|16|18|28|52|55|56|92)\b|connection (?:reset|timed out|refused)|'
+    r'could not resolve (?:host|proxy)|failed to connect|early EOF|unexpected disconnect|'
+    r'network is unreachable|TLS connection was non-properly terminated|'
+    r'(?:returned error: |HTTP/\S+ )(?:408|429|5\d\d)\b', re.I)
+
+
+def remote_git(path, *arguments):
+    env = dict(os.environ, LC_ALL='C', GIT_TERMINAL_PROMPT='0',
+               GIT_HTTP_LOW_SPEED_LIMIT='1', GIT_HTTP_LOW_SPEED_TIME='120')
+    for attempt, delay in enumerate((2, 4, 8, 0), 1):
+        if regression.STOP.is_set():
+            raise RuntimeError('Git transfer cancelled')
+        try:
+            return git(path, *arguments, stderr=subprocess.PIPE, env=env, errors='replace')
+        except subprocess.CalledProcessError as error:
+            reason = TRANSIENT_GIT.search(error.stderr or '')
+            if not delay or not reason:
+                if error.stderr:
+                    print(error.stderr.rstrip(), file=sys.stderr, flush=True)
+                raise
+            print(f'[retry] git {arguments[0]} {reason[0]}, {delay}s 后第 {attempt + 1}/4 次尝试',
+                  file=sys.stderr, flush=True)
+            if regression.STOP.wait(delay):
+                raise RuntimeError('Git transfer cancelled') from error
 
 
 def clean_source(path):
@@ -3115,7 +3144,7 @@ def resolve_ref(repository, ref):
         return revision(os.environ['GITHUB_SHA'])
     name = 'refs/heads/' + branch
     git(ROOT, 'check-ref-format', name)
-    result = git(ROOT, 'ls-remote', '--exit-code', '--refs', github_url(repository), name)
+    result = remote_git(ROOT, 'ls-remote', '--exit-code', '--refs', github_url(repository), name)
     sha, actual = result.split()
     if actual != name:
         raise ValueError('unexpected remote branch')
@@ -3126,7 +3155,7 @@ def cache_key(inputs):
     return hashlib.sha256(regression.canonical(inputs)).hexdigest()
 
 
-def git_objects(cache, repository, commit, seeds):
+def git_objects(cache, repository, commit, seeds, *, offline=False):
     """Pin the exact commit, preferring local Git objects even in a dirty checkout."""
     url = github_url(repository)
     commit = revision(commit)
@@ -3139,7 +3168,7 @@ def git_objects(cache, repository, commit, seeds):
                       capture_output=True, text=True).stdout.strip() == commit:
         git(mirror, 'cat-file', '-e', commit + '^{commit}')
         return mirror
-    for source in [*seeds, url]:
+    for source in (seeds if offline else [*seeds, url]):
         if isinstance(source, Path):
             if not (source / '.git').exists():
                 continue
@@ -3153,15 +3182,45 @@ def git_objects(cache, repository, commit, seeds):
                 continue
         print(f'[cache] Git {repository}@{commit[:10]} from {"local" if source != url else "GitHub"}', flush=True)
         try:
-            git(mirror, 'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--depth=1',
-                str(source), f'{commit}:{ref}')
+            fetch = remote_git if source == url else git
+            fetch(mirror, 'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--depth=1',
+                  str(source), commit)
         except subprocess.CalledProcessError:
             if source == url:
                 raise
             continue
-        if git(mirror, 'rev-parse', ref + '^{commit}') != commit:
+        if git(mirror, 'rev-parse', 'FETCH_HEAD^{commit}') != commit:
             raise ValueError('unexpected Git object')
+        git(mirror, 'update-ref', ref, commit)
         return mirror
+    return None
+
+
+def submodule_pins(path, commit):
+    # Read both the origin and gitlink from the same commit, including in
+    # bare mirrors. Never trust branch settings or a modified working tree.
+    modules = revision(commit) + ':.gitmodules'
+    entry = git(path, 'ls-tree', commit, '--', '.gitmodules')
+    if not entry:
+        return
+    if not entry.startswith('100'):
+        raise ValueError('invalid .gitmodules')
+    if not git(path, 'cat-file', '-p', modules):
+        return
+    entries = git(path, 'config', '--blob', modules, '--get-regexp', r'^submodule\..*\.path$')
+    for entry in entries.splitlines():
+        key, relative = entry.split(maxsplit=1)
+        if (not re.fullmatch(r'[\w./-]+', relative) or relative.startswith('/') or
+                any(part in ('', '.', '..', '.git') for part in relative.split('/'))):
+            raise ValueError('unsafe submodule path')
+        record = git(path, 'ls-tree', commit, '--', relative)
+        if not record.startswith('160000 commit '):
+            continue
+        origin = git(path, 'config', '--blob', modules, '--get', key[:-4] + 'url')
+        repo = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)', origin)
+        if not repo:
+            raise ValueError(f'unsupported submodule origin for {relative}')
+        yield relative, repo[1].removesuffix('.git'), revision(record.split()[2])
 
 
 def checkout_tree(cache, mirror, commit, path, seed, depth=0):
@@ -3172,30 +3231,15 @@ def checkout_tree(cache, mirror, commit, path, seed, depth=0):
     git(path, 'init', '-q')
     git(path, 'fetch', '-q', '--no-tags', '--depth=1', str(mirror), 'refs/sting/' + revision(commit))
     git(path, 'checkout', '-q', '--detach', commit)
-    modules = path / '.gitmodules'
-    if not modules.is_file() or not modules.stat().st_size:
+    modules = list(submodule_pins(path, commit))
+    if not modules:
         return
-    if modules.is_symlink():
-        raise ValueError('invalid .gitmodules')
-    # Use gitlinks, not branch settings from .gitmodules. Never fetch arbitrary
-    # file paths, helpers or hosts supplied by a DUT checkout.
-    entries = git(path, 'config', '-f', '.gitmodules', '--get-regexp', r'^submodule\..*\.path$')
-    for entry in entries.splitlines():
-        key, relative = entry.split(maxsplit=1)
-        if not re.fullmatch(r'[\w./-]+', relative) or (path / relative) != (path / relative).resolve():
-            raise ValueError('unsafe submodule path')
+    for index, (relative, repo, pin) in enumerate(modules, 1):
+        if depth == 0:
+            print(f'[source] {path.name} 子模块 {index}/{len(modules)} {relative}@{pin[:10]}', flush=True)
         child = path / relative
-        if not child.is_relative_to(path) or child == path:
-            raise ValueError('invalid submodule directory')
-        record = git(path, 'ls-tree', 'HEAD', '--', relative)
-        if not record.startswith('160000 commit '):
-            continue
-        pin = revision(record.split()[2])
-        origin = git(path, 'config', '-f', '.gitmodules', '--get', key[:-4] + 'url')
-        repo = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)', origin)
-        if not repo:
-            raise ValueError(f'unsupported submodule origin for {relative}')
-        repo = repo[1].removesuffix('.git')
+        if child != child.resolve():
+            raise ValueError('unsafe submodule path')
         git(path, 'submodule', 'init', '-q', '--', relative)
         objects = git_objects(cache, repo, pin, [seed / relative])
         checkout_tree(cache, objects, pin, child, seed / relative, depth + 1)
@@ -3285,7 +3329,14 @@ def verify_reference_sources(identity):
             raise ValueError(f'NEMU build input changed: {path}')
 
 
+def build_phase(arguments, phase, detail):
+    # Preserve the current phase even after thousands of compiler log lines.
+    regression.atomic_json(Path(arguments.root) / 'phase.json', dict(phase=phase, detail=detail, started=time.time()))
+    print(f'[phase] {phase} {detail}', flush=True)
+
+
 def native_make(settings, root, arguments, component):
+    build_phase(arguments, '编译', component if component == 'NEMU' else f'EMU ({arguments.backend})')
     environment = os.environ.copy()
     for key in ('SUB2API_API_KEY', 'STING_API_KEY_FILE', 'GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OUTPUT',
                 'GITHUB_STEP_SUMMARY', 'NOOP_HOME', 'NEMU_HOME'):
@@ -3312,6 +3363,7 @@ def build_component(cache, inputs, settings, arguments, objects, commit, seed):
     bundle = cache / 'builds' / uuid.uuid4().hex
     name = inputs['component']
     path = bundle / name
+    build_phase(arguments, '源码准备', f'{name}@{commit[:10]}')
     checkout_tree(cache, objects, commit, path, seed)
     clean_source(path)
     identity = dict(inputs=inputs, commit=commit, submodules=git(path, 'submodule', 'status', '--recursive'),
@@ -3407,19 +3459,105 @@ def cache_writer(cache):
         lock.rmdir()
 
 
+def shared_cache(settings, repository):
+    github_url(repository)
+    results = Path(settings['results'])
+    if not results.is_absolute():
+        raise ValueError('deployment results must be absolute')
+    cache = results.resolve() / '.sting-cache' / cache_key(repository)
+    cache.parent.mkdir(exist_ok=True, mode=0o700)
+    cache.mkdir(exist_ok=True, mode=0o700)
+    if (cache.resolve() != cache or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o022 or
+            cache.parent.stat().st_uid != os.getuid() or cache.parent.stat().st_mode & 0o022):
+        raise ValueError('unsafe shared build cache directory')
+    return cache
+
+
+def write_downloader(path, missing):
+    # Transfer only Git objects. A pack contains no local repository config,
+    # hooks, absolute gitdir pointers or uncommitted changes.
+    with path.open('x') as output:
+        output.write("""#!/usr/bin/env bash
+set -euo pipefail
+out="$PWD/sting-packs"
+mkdir -p "$out"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+download() {
+    local url=$1 sha=$2
+    if test -f "$out/$sha.pack"; then return; fi
+    echo "$url@$sha"
+    git init -q --bare "$tmp/$sha"
+    git -C "$tmp/$sha" fetch --no-tags --depth=1 "$url" "$sha"
+    echo "$sha" | git -C "$tmp/$sha" pack-objects --stdout --revs > "$out/$sha.pack.tmp"
+    mv "$out/$sha.pack.tmp" "$out/$sha.pack"
+}
+""")
+        for repo, pin in sorted(missing):
+            output.write(shlex.join(['download', github_url(repo), pin]) + '\n')
+
+
+def import_pack(cache, repo, pin, pack):
+    with tempfile.TemporaryDirectory(prefix='sting-import-') as temp:
+        source = Path(temp)
+        git(source, 'init', '-q')
+        with pack.open('rb') as stream:
+            git(source, 'index-pack', '--stdin', stdin=stream)
+        # The download deliberately excludes parent history. Verify the
+        # entire pinned tree in isolation before publishing into the mirror.
+        (source / '.git/shallow').write_text(pin + '\n')
+        git(source, 'update-ref', 'refs/heads/import', pin)
+        git(source, 'fsck', '--connectivity-only', '--no-dangling', pin)
+        return git_objects(cache, repo, pin, [source], offline=True)
+
+
+def prefill(arguments):
+    source = arguments.source.expanduser().resolve(strict=True)
+    if not source.is_dir():
+        raise ValueError('expected a checkout or a pack directory')
+    commit = arguments.dut_sha or git(ROOT, 'rev-parse', 'HEAD')
+    cache = shared_cache(regression.runner_config(DEPLOYMENT)['ci'], arguments.repository)
+    loaded, missing = set(), {}
+
+    def visit(parent, sha, base, depth=0):
+        if depth > 32:
+            raise ValueError('excessive submodule nesting')
+        for relative, repo, pin in submodule_pins(parent, sha):
+            key = (repo.lower(), pin)
+            if key in loaded:
+                continue
+            seed = base / relative
+            mirror = git_objects(cache, repo, pin, [seed], offline=True)
+            pack = source / (pin + '.pack')
+            if not mirror and pack.is_file():
+                mirror = import_pack(cache, repo, pin, pack)
+            if not mirror:
+                missing[key] = (repo, pin)
+                continue
+            loaded.add(key)
+            missing.pop(key, None)
+            visit(mirror, pin, seed, depth + 1)
+
+    with cache_writer(cache):
+        visit(ROOT, revision(commit), source)
+    for repo, pin in sorted(missing.values()):
+        print(f'[missing] {repo}@{pin}')
+    print(f'子模块版本已就绪 {len(loaded)}，缺失 {len(missing)}，DUT {commit}')
+    if missing and arguments.download_script:
+        write_downloader(arguments.download_script, missing.values())
+        print(f'下载脚本已生成 {arguments.download_script}')
+    return int(bool(missing))
+
+
 def build(arguments):
     settings = deployment()
     root = Path(arguments.root)
     root.mkdir(parents=True, exist_ok=False)
+    build_phase(arguments, '源码准备', '检查源码和构建缓存')
     shutil.copytree(ROOT / 'scripts/sting', root / 'framework/scripts/sting',
                     ignore=shutil.ignore_patterns('__pycache__'))
     if getattr(arguments, 'dut_sha', None) and arguments.nemu_sha:
-        cache = Path(settings['results']).resolve() / '.sting-cache' / cache_key(os.environ['GITHUB_REPOSITORY'])
-        cache.parent.mkdir(exist_ok=True, mode=0o700)
-        cache.mkdir(exist_ok=True, mode=0o700)
-        if (cache.resolve() != cache or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o022 or
-                cache.parent.stat().st_uid != os.getuid() or cache.parent.stat().st_mode & 0o022):
-            raise ValueError('unsafe shared build cache directory')
+        cache = shared_cache(settings, os.environ['GITHUB_REPOSITORY'])
         # A single writer publishes the index only after all build checks pass.
         # Hits reference stable generations, never the mutable index or a previous run.
         with cache_writer(cache):
@@ -3432,6 +3570,7 @@ def build(arguments):
             clean_source(source)
             shutil.move(str(source), root / name)
         identity = compile_checkout(settings, root, arguments)
+    build_phase(arguments, '测试准备', '校验产物并生成测试清单')
     config = runtime_config(settings, root, identity['dut_commit'], arguments)
     regression.write_json(root / 'config.json', config)
     identity['framework_commit'] = git(ROOT, 'rev-parse', 'HEAD')
@@ -3561,6 +3700,7 @@ def publish_ci(arguments):
         'failure' if 'failure' in results else 'cancelled' if 'cancelled' in results else 'incomplete')
     directory = run_directory(arguments.root)
     final = count_summary(directory, status)
+    print(f'[result] {final}', flush=True)
     return int(status == 'success' and final != 'success')
 
 
@@ -3569,6 +3709,11 @@ def ci_arguments(parser):
     for action in ('config', 'plan', 'run', 'finalize', 'configure'):
         commands.add_parser(action)
     commands.add_parser('readiness')
+    prefill_parser = commands.add_parser('prefill', help='seed the shared cache offline using pinned DUT submodules')
+    prefill_parser.add_argument('--repository', required=True, help='GitHub owner/repository of the CI workflow')
+    prefill_parser.add_argument('--source', type=Path, required=True, help='local checkout or downloaded packs')
+    prefill_parser.add_argument('--dut-sha', help='full local DUT commit, defaults to HEAD')
+    prefill_parser.add_argument('--download-script', type=Path, help='write a new Bash script for missing pins')
     commands.add_parser('log').add_argument('stage', choices=[
         'readiness', 'build', 'worker', 'diagnose', 'publish', 'targeted', 'plan', 'run', 'finalize'])
     build_parser = commands.add_parser('build')
@@ -3596,6 +3741,10 @@ def ci_arguments(parser):
 
 
 def ci_command(arguments):
+    if arguments.ci_action == 'prefill':
+        # Keep Git offline even for partial clones with lazy object fetching.
+        os.environ['GIT_ALLOW_PROTOCOL'] = 'file'
+        return prefill(arguments)
     if arguments.ci_action == 'log':
         try:
             ci_log(arguments.stage)

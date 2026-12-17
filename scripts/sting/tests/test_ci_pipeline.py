@@ -282,6 +282,65 @@ class CIPipelineTests(unittest.TestCase):
         self.assertIn('running', text)
         self.assertFalse((self.root / 'ci-123-1.log').exists())
 
+    def test_progress_follows_build_then_ready_queue(self):
+        directory = self.root / 'run'
+        build = directory / '.sting/ci'
+        build.mkdir(parents=True)
+        log = directory / 'ci.log'
+        args = argparse.Namespace(ci=True, run_dir=None)
+
+        def check(expected, code=0):
+            with patch.object(regression, 'load_config', return_value=dict(paths=dict(results=str(self.root)))), \
+                    patch.object(sys, 'stdout', new_callable=io.StringIO) as out:
+                self.assertEqual(regression.show_progress(args), code)
+                self.assertIn(expected, out.getvalue())
+                self.assertNotIn('STING error', out.getvalue())
+
+        check('等待 CI')
+        log.write_text('[time][readiness][host] start\n')
+        check('预检')
+        self.arguments.root = build
+        debug.build_phase(self.arguments, '源码准备', 'XiangShan')
+        log.write_text('[time][build][host] [cache] Git org/module@0123456789 from GitHub\n'
+                       '[time][build][host] [retry] git fetch curl 56\n')
+        check('源码准备  Git org/module')
+        check('[retry]')
+        debug.build_phase(self.arguments, '编译', 'EMU')
+        log.write_text('x' * 100000 + '\n[time][build][host] Compiling file.cpp\n')
+        check('编译  EMU')
+        check('Compiling file.cpp')
+        debug.build_phase(self.arguments, '测试准备', '生成测试清单')
+        check('测试准备')
+        regression.write_json(build.parent / 'ready.json', dict(total=2))
+        check('阶段=测试  PASS=0  non-PASS=0  已完成=0/2')
+
+    def test_progress_preserves_old_failed_download_after_publish(self):
+        (self.root / 'ci.log').write_text(
+            '[time][build][host] [cache] Git org/ready-to-run@86874aec87 from GitHub\n'
+            '[time][build][host] error: RPC failed; curl 56 Recv failure: Connection reset by peer\n'
+            '[time][build][host] fatal: early EOF\n'
+            '[time][build][host] STING debug error: exit 128\n[time][publish][host] end\n')
+        with patch.object(sys, 'stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(regression.show_progress(argparse.Namespace(ci=False, run_dir=self.root)), 1)
+            for text in ('源码准备', '失败', 'ready-to-run', 'curl 56'):
+                self.assertIn(text, out.getvalue())
+
+    def test_remote_git_retries_only_network_failures(self):
+        reset = subprocess.CalledProcessError(128, 'git', stderr='error: RPC failed; curl 56')
+        timeout = subprocess.CalledProcessError(128, 'git', stderr='fatal: HTTP/2 503')
+        with patch.object(debug, 'git', side_effect=[reset, timeout, 'ok']), \
+                patch.object(regression.STOP, 'wait', return_value=False) as wait:
+            self.assertEqual(debug.remote_git(self.root, 'fetch'), 'ok')
+            self.assertEqual([item.args[0] for item in wait.call_args_list], [2, 4])
+        for message, count in [('fatal: Authentication failed', 1), ('fatal: not our ref', 1),
+                               ('fatal: early EOF', 4), ('fatal: Could not resolve host: github.com', 4)]:
+            error = subprocess.CalledProcessError(128, 'git', stderr=message)
+            with patch.object(debug, 'git', side_effect=error) as command, \
+                    patch.object(regression.STOP, 'wait', return_value=False):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    debug.remote_git(self.root, 'ls-remote')
+                self.assertEqual(command.call_count, count)
+
     def test_ci_progress_includes_live_batch_and_completed_batches(self):
         root = self.root / 'full-123-1'
         first, second = root / 'batch-00000', root / 'batch-00001'
@@ -575,6 +634,51 @@ class CIPipelineTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 debug.git_objects(cache, 'example/test', 'e' * 40, [])
         self.assertEqual((leaf / 'Top.scala').read_text(), 'uncommitted')
+
+    def test_prefill_handles_missing_pin_pack_and_nested_checkout_offline(self):
+        dut, seed = self.root / 'dut', self.root / 'old'
+        leaf = self.root / 'remote.git'
+        old = self.commit(leaf, 'file', 'old')
+        pin = self.commit(leaf, 'file', 'pinned')
+        self.commit(leaf, 'file', 'newer')
+        sub = seed / 'sub'
+        self.commit(sub / 'nested', 'file', 'old')
+        for parent, name, sha in [(sub, 'nested', pin), (dut, 'sub', None)]:
+            parent.mkdir(exist_ok=True)
+            debug.git(parent, 'init', '-q')
+            debug.git(parent, 'update-index', '--add', '--cacheinfo', f'160000,{sha or subpin},{name}')
+            subpin = self.commit(parent, '.gitmodules', f'[submodule "{name}"]\n path = {name}\n'
+                                 f' url = https://github.com/org/{name}.git\n')
+        (dut / '.gitmodules').write_text('dirty')
+        (sub / '.gitmodules').write_text('dirty')
+        script = self.root / 'download.sh'
+        args = argparse.Namespace(source=seed, repository='org/dut', dut_sha=None, download_script=script)
+        env = dict(GIT_ALLOW_PROTOCOL='file', GIT_CONFIG_COUNT='1',
+                   GIT_CONFIG_KEY_0=f'url.{leaf.as_uri()}.insteadOf',
+                   GIT_CONFIG_VALUE_0='https://github.com/org/nested.git')
+        with patch.dict(os.environ, env), patch.object(debug, 'ROOT', dut), \
+                patch.object(regression, 'runner_config', return_value=dict(ci=self.settings)), \
+                patch.object(debug, 'remote_git', side_effect=AssertionError('unexpected network')):
+            self.assertEqual(debug.prefill(args), 1)
+            self.assertIn(pin, script.read_text())
+            self.assertNotIn(old, script.read_text())
+            subprocess.run(['bash', script], cwd=self.root, check=True)
+            args.source = self.root / 'sting-packs'
+            pack = args.source / (pin + '.pack')
+            payload = pack.read_bytes()
+            pack.write_bytes(payload[:20])
+            with self.assertRaises(subprocess.CalledProcessError):
+                debug.prefill(args)
+            cache = debug.shared_cache(self.settings, args.repository)
+            self.assertFalse((cache / 'writer.lock').exists())
+            self.assertIsNone(debug.git_objects(cache, 'org/nested', pin, [], offline=True))
+            pack.write_bytes(payload)
+            self.assertEqual(debug.prefill(args), 0)
+            mirror = debug.git_objects(cache, 'org/dut', subpin, [dut])
+            dest = self.root / 'checkout'
+            debug.checkout_tree(cache, mirror, subpin, dest, self.root / 'empty')
+            self.assertEqual((dest / 'sub/nested/file').read_text(), 'pinned')
+            self.assertEqual((sub / '.gitmodules').read_text(), 'dirty')
 
     def test_cache_build_reuse_invalidation_and_isolated_runs(self):
         # Real Git repositories, Makefiles, checksums, queue creation and profile

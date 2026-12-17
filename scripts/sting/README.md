@@ -117,6 +117,24 @@ STING_CI=1 STING_SERVERS="$(hostname -s)" python3 scripts/sting/debug.py ci read
 
 在 `.sting/ci/build-identity.json` 中查看请求的 DUT 提交 `requested_dut_commit` 和实际编译的提交 `dut_commit`。仅变更根目录 README、`.github/` 或 `scripts/sting/` 时两者可能不同。每轮创建独立队列和日志，源码与二进制链接到对应的缓存目录。保留历史任务所引用的缓存，避免修改其中的文件。
 
+### 离线预填充子模块
+
+在编译节点指定工作流仓库名和已有的 XiangShan 源码目录。默认按当前仓库的 `HEAD` 递归匹配子模块。使用其他版本时追加 `--dut-sha <完整提交号>`，该提交须已存在于当前仓库。
+
+```shell
+python3 scripts/sting/debug.py ci prefill --repository OWNER/XiangShan \
+  --source ~/xs-env/XiangShan --download-script fetch-sting.sh
+```
+
+缺少版本时命令返回 1，已匹配的版本保留在共享缓存。将生成的脚本复制到联网机器，执行 `bash fetch-sting.sh`，再将生成的 `sting-packs/` 目录上传到编译节点。执行以下命令校验并导入。
+
+```shell
+python3 scripts/sting/debug.py ci prefill --repository OWNER/XiangShan \
+  --source ./sting-packs --download-script fetch-next.sh
+```
+
+若新导入的模块还有缺失的嵌套依赖，使用新脚本重复下载和导入，直到缺失数为 0。脚本路径须使用新文件名。CI 拉取源码或解析分支遇到临时网络错误时，依次等待 2、4、8 秒重试，最多尝试 4 次。
+
 ### 查看结果
 
 CI 回归和定向测试将每轮结果写入 Runner 本地配置中的 `ci.results`。
@@ -124,7 +142,7 @@ CI 将各主机的标准输出和错误输出合并到运行目录的 `ci.log`�
 本地 `debug.py run` 使用 `paths.results`，最近一次的目录记录在 `build/sting-debug/latest-run.json`。
 本地 `targeted` 默认写入 `/tmp/sting-targeted-results/`，可通过 `--results` 指定目录。
 
-使用 `progress` 查看最近一次本地测试的全局通过数。加 `--ci` 查看最近写入日志的 CI 任务，或用 `--run-dir` 固定到指定运行目录。
+使用 `progress` 查看最近一次本地测试的全局通过数。加 `--ci` 查看最近写入日志的 CI 任务，或用 `--run-dir` 固定到指定运行目录。源码准备时查看当前子模块，编译时查看组件、用时和最近输出，生成测试清单后查看通过数和剩余用例数。
 
 ```shell
 python3 scripts/sting/regression.py progress

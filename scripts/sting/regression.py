@@ -2841,6 +2841,67 @@ def progress_counts(directory):
     return total, sum(row['passed'] for row in counts), sum(row['failed'] for row in counts)
 
 
+def ci_progress(directory):
+    """Read a bounded log tail. Older runs have no persistent build phase."""
+    log = directory / 'ci.log'
+    with log.open('rb') as stream:
+        stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+        lines = stream.read().decode(errors='replace').splitlines()
+    phase_file = directory / '.sting/ci/phase.json'
+    state = load(phase_file) if phase_file.is_file() else {}
+    phase = state.get('phase', '源码准备')
+    detail = state.get('detail', '等待构建')
+    failure = reason = last = result = module = source = ''
+    published = False
+    for line in lines:
+        message = re.sub(r'^(?:\[[^\]]+\]){3} ', '', line).strip()
+        if '[publish]' in line:
+            published = True
+            if message.startswith('[result] '):
+                result = message.split()[-1]
+        if message.startswith(('STING debug error:', 'STING error:')):
+            failure = message
+        if message.startswith(('error: RPC failed', 'fatal:', 'make: ***')):
+            reason = reason or message
+        if message.startswith('[phase] '):
+            module = reason = source = ''
+        if message.startswith('[source] '):
+            source = message[9:]
+            module = reason = ''
+        if message.startswith('[cache] Git '):
+            module = message[8:]
+            reason = ''
+        if not state:
+            if '[readiness]' in line:
+                phase, detail = '预检', '检查运行环境'
+            if '[build]' in line and message == 'start':
+                phase, detail = '源码准备', '检查源码和构建缓存'
+            if message.startswith('[cache] Git '):
+                phase, detail = '源码准备', message[8:]
+            elif re.match(r'(?:make(?:\[\d+\])?: |(?:g\+\+|clang\+\+|gcc) |(?:\+ )?CC )', message):
+                phase, detail = '编译', '构建中'
+        if '[build]' in line and message not in ('', 'start', 'end') and not message.startswith('STING '):
+            last = message
+    if phase == '源码准备':
+        detail = module or source or detail
+        if source and module:
+            detail = f'{source}  {module}'
+    if failure or published:
+        status = '失败' if failure or result == 'failure' else '已结束，未生成测试清单'
+        if result == 'cancelled':
+            status = '已取消'
+        print(f'阶段={phase}  {detail}  状态={status}')
+        if reason or failure:
+            print((reason or failure)[:240])
+        print(f'日志={log}')
+        return 1
+    elapsed = f"  已用时={max(0, int(time.time() - state['started']))}s" if 'started' in state else ''
+    print(f'阶段={phase}  {detail}{elapsed}')
+    if last and not last.startswith(('[phase]', '[source]', '[cache] Git ')) and detail not in last:
+        print(f'最近输出={last[:200]}')
+    return 0
+
+
 def show_progress(arguments):
     import debug
     directory = arguments.run_dir
@@ -2848,14 +2909,19 @@ def show_progress(arguments):
         root = Path(load_config(debug.DEPLOYMENT, ci_results=True)['paths']['results'])
         logs = list(root.glob('*/ci.log')) + list(root.glob('full-*/batch-*/ci.log'))
         if not logs:
-            raise ValueError(f'{root} 下没有 CI 运行日志')
+            print(f'等待 CI 生成运行日志  {root}')
+            return 0
         directory = max(logs, key=lambda path: path.stat().st_mtime_ns).parent
         if (directory.parent / 'batches.json').is_file():
             directory = directory.parent
     elif not directory:
         directory = Path(load(debug.STATE / 'latest-run.json')['run_dir'])
+    print(directory)
+    if ((directory / 'ci.log').is_file() and not (state_directory(directory) / 'ready.json').is_file()
+            and not (directory / 'seal.json').is_file() and not (directory / 'batches.json').is_file()):
+        return ci_progress(directory)
     total, passed, failed = progress_counts(directory)
-    print(f'{directory}\nPASS={passed}  non-PASS={failed}  已完成={passed + failed}/{total}  '
+    print(f'阶段=测试  PASS={passed}  non-PASS={failed}  已完成={passed + failed}/{total}  '
           f'未完成={total - passed - failed}')
     return 0
 
