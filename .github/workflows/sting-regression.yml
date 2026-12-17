@@ -28,6 +28,10 @@ on:
         description: Concurrent waveform replays on the diagnosis host (0 for automatic)
         type: number
         default: 0
+      ai_slots:
+        description: Concurrent AI diagnoses (positive integer, 1 for serial)
+        type: number
+        default: 2
       batch_root:
         description: Frozen shared batch root (automatic continuation only)
         type: string
@@ -71,6 +75,7 @@ on:
 
 env:
   STING_CI: '1'
+  STING_AI_SLOTS: ${{ inputs.ai_slots }}
   STING_SERVERS: ${{ inputs.servers || vars.STING_SERVERS }}
   STING_BUILD_HOST: ${{ inputs.build_host }}
   STING_DIAGNOSIS_HOST: ${{ inputs.diagnosis_host }}
@@ -101,6 +106,7 @@ jobs:
       test_branch: kunminghu-v3
       slots: ${{ inputs.slots || 0 }}
       replay_slots: ${{ inputs.replay_slots || 0 }}
+      ai_slots: ${{ github.event_name == 'schedule' && 2 || inputs.ai_slots }}
       selection_seed: ${{ fromJSON(github.run_number) }}
 
   targeted:
@@ -130,6 +136,7 @@ jobs:
           submodules: recursive
           persist-credentials: false
       - name: Validate requested source and run targeted case with automatic diagnosis
+        id: sting
         env:
           EMU_PATH: ${{ inputs.emu_path }}
           ELF_PATH: ${{ inputs.elf_path }}
@@ -151,6 +158,12 @@ jobs:
             --backend "$BACKEND" \
             --threads "$EMU_THREADS" \
             "${mode[@]}" 2>&1 | python3 scripts/sting/debug.py ci log targeted
+      - &sting-warning
+        name: Show STING findings
+        if: steps.sting.outputs.sting_warning
+        env:
+          STING_WARNING: ${{ steps.sting.outputs.sting_warning }}
+        run: printf '::warning title=STING::%s\n' "$STING_WARNING"
 
   config:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.mode != 'nightly' }}
@@ -163,7 +176,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.framework_ref || github.sha }}
       - id: config
-        run: python3 scripts/sting/debug.py ci config
+        run: python3 scripts/sting/debug.py ci config --ai-slots "$STING_AI_SLOTS"
 
   plan:
     if: ${{ inputs.mode != 'targeted' && inputs.mode != 'nightly' }}
@@ -222,6 +235,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.framework_ref || github.sha }}
       - name: Reconcile, diagnose and dispatch next batch
+        id: sting
         env:
           STING_SLOTS: ${{ inputs.slots }}
           STING_REPLAY_SLOTS: ${{ inputs.replay_slots }}
@@ -232,3 +246,4 @@ jobs:
           STING_FRAMEWORK_REF: ${{ inputs.framework_ref || github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: python3 -u scripts/sting/debug.py ci finalize 2>&1 | python3 scripts/sting/debug.py ci log finalize
+      - *sting-warning

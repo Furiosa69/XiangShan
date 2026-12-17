@@ -53,6 +53,52 @@ class RegressionTests(unittest.TestCase):
         regression.STOP.clear()
         self.temporary.cleanup()
 
+    def test_live_reports_visible_before_parallel_ai_finishes_and_reused_on_resume(self):
+        state = self.root / '.sting'
+        worker = state / 'worker'
+        worker.mkdir(parents=True)
+        records = [dict(id=key, path=key + '.elf', status='failed', evidence=key) for key in ('slow', 'fast')]
+        (worker / 'records.jsonl').write_text(''.join(json.dumps(record) + '\n' for record in records))
+        groups = [dict(fingerprint=r['id'], members=[r['id']]) for r in records]
+        adapter = self.root / 'adapter.py'
+        adapter.write_text("""
+import json, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+key = json.load(sys.stdin)['group']['fingerprint']
+if key == 'slow':
+    deadline = time.monotonic() + 8
+    while '已发布 1/2' not in (root / 'README.md').read_text():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    case = root / 'failures/fast'
+    assert (case / 'waveform.fst').read_bytes() == b'fast wave'
+    assert (case / 'analysis.md').is_file() and (case / 'evidence.json').is_file()
+    assert not (root / 'failures/slow').exists()
+    assert not (root / '.sting/diagnosis.json').exists()
+    (root / 'observed').touch()
+print('# 错误现象\\n' + key + '\\n# AI初步推理\\n待核实。\\n# 结合波形的深度分析\\n待复核。'
+      '\\n# 修改建议\\n待复核。\\n# 其它信息\\nsting-debug-v1 pending_human_review。')
+""")
+        wave = self.root / 'fast.fst'
+        wave.write_bytes(b'fast wave')
+        replay = dict(fast=dict(case_id='fast', same_difference=True, waveform=dict(
+            format='fst', path=str(wave), bytes=wave.stat().st_size, sha256=regression.digest(wave))))
+        self.config['ai'].update(enabled=True, command=[sys.executable, str(adapter)])
+        self.config['execution']['crosscheck_diff'] = False
+        with patch.object(regression, 'diagnosis_groups', return_value=(self.config, groups)), \
+                patch.object(debug, 'collect', return_value=replay):
+            self.assertEqual(regression.diagnose(self.root, ai_slots=2), 0)
+            self.assertTrue((self.root / 'observed').exists())
+            (self.root / 'failures/fast/analysis.md').unlink()
+            with patch.object(regression, 'adapter_environment', side_effect=AssertionError('unexpected retry')):
+                self.assertEqual(regression.diagnose(self.root, ai_slots=1), 0)
+        self.assertTrue((self.root / 'failures/fast/analysis.md').is_file())
+        index = (self.root / 'README.md').read_text()
+        self.assertNotIn('诊断进行中', index)
+        self.assertLess(index.index('slow.elf'), index.index('fast.elf'))
+        self.assertEqual(regression.load(state / 'diagnosis.json')['delivery']['nonpass_count'], 2)
+
     def test_enabled_replay_expands_group_to_cases_and_fails_incomplete_delivery(self):
         self.cases(2)
         self.write_emu("print('s6 different at pc = 0x80000000, right = 0x40, wrong = 0x20'); raise SystemExit(1)")
@@ -392,6 +438,60 @@ class RegressionTests(unittest.TestCase):
         self.assertFalse(regression.summarize(directory)['ok'])
         self.assertIn('FAIL', (directory / 'report.md').read_text())
 
+    def test_parallel_ai_bounds_workers_and_retries_only_failed_cases(self):
+        adapter = self.root / 'adapter.py'
+        adapter.write_text("""
+import json, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+key = json.load(sys.stdin)['group']['fingerprint']
+with (root / 'calls').open('a') as log:
+    print(key, file=log)
+if key == 'first':
+    # Only the second slot can reach the third case while this slot is blocked.
+    deadline = time.monotonic() + 5
+    while not (root / 'third').exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+if key == 'second' and not (root / 'retry').exists():
+    print('invalid response')
+    sys.exit(1)
+if key == 'third':
+    (root / 'third').touch()
+print('# 错误现象\\n' + key + '\\n# AI初步推理\\n证据不足。\\n# 结合波形的深度分析\\n未提供波形。'
+      '\\n# 修改建议\\n核验后决定。\\n# 其它信息\\nsting-debug-v1 pending_human_review。')
+""")
+        self.config['ai'].update(enabled=True, command=[sys.executable, str(adapter)])
+        labels = ['first', 'second', 'third']
+        groups = [dict(fingerprint=label, members=[label]) for label in labels]
+        with patch.object(regression, 'report_progress', wraps=regression.report_progress) as progress:
+            result = regression.analyze_groups(self.root, self.config, groups, (), 2)
+        self.assertEqual([item['fingerprint'] for item in result], labels)
+        self.assertIn('first', result[0]['diagnosis'])
+        self.assertIn('error', result[1])
+        self.assertIn('third', result[2]['diagnosis'])
+        snapshots = [call.kwargs for call in progress.call_args_list]
+        self.assertEqual(max(row['active'] for row in snapshots), 2)
+        self.assertTrue(any(row['failed'] == 1 and [r['case'] for r in row['running']] == ['first', 'third']
+                            for row in snapshots))
+        self.assertEqual(len(list((self.root / 'diagnosis-checkpoints').glob('*.json'))), 2)
+        (self.root / 'retry').touch()
+        with patch.object(regression, 'report_progress', wraps=regression.report_progress) as progress:
+            retried = regression.analyze_groups(self.root, self.config, groups, (), 1)
+        self.assertTrue(all('error' not in item for item in retried))
+        self.assertEqual(max(call.kwargs['active'] for call in progress.call_args_list), 1)
+        self.assertCountEqual((self.root / 'calls').read_text().splitlines(), labels + ['second'])
+
+    def test_parallel_ai_cancel_skips_pending_adapters_and_preserves_order(self):
+        self.config['ai']['enabled'] = True
+        groups = [dict(fingerprint=str(i), members=[i]) for i in range(3)]
+        regression.STOP.set()
+        with patch.object(regression.subprocess, 'Popen') as launch:
+            result = regression.analyze_groups(self.root, self.config, groups, (), 2)
+        launch.assert_not_called()
+        self.assertEqual([item['members'] for item in result], [[0], [1], [2]])
+        self.assertTrue(all('interrupted' in item['error'] for item in result))
+
     def test_adapter_contract_and_rejection(self):
         self.write_emu("print('difftest mismatch')")
         self.cases(1)
@@ -541,7 +641,7 @@ class RegressionTests(unittest.TestCase):
         first = Path(state['batches'][0]['run_dir'])
         self.run_mock(first)
         environment = dict(STING_RUN_DIR=str(first), STING_BATCH_ROOT=str(root), STING_BATCH_INDEX='0',
-                           STING_SLOTS='32', STING_REPLAY_SLOTS='12',
+                           STING_SLOTS='32', STING_REPLAY_SLOTS='12', STING_AI_SLOTS='3',
                            STING_NEXT_INDEX='1', GITHUB_REF_NAME='test-branch', GITHUB_REPOSITORY='owner/repo',
                            GITHUB_SHA='f' * 40)
         with patch.dict(os.environ, environment), patch.object(sys, 'argv', ['debug.py', 'ci', 'finalize']), \
@@ -552,6 +652,7 @@ class RegressionTests(unittest.TestCase):
             self.assertEqual(dispatched['inputs']['batch_index'], '1')
             self.assertEqual(dispatched['inputs']['slots'], 32)
             self.assertEqual(dispatched['inputs']['replay_slots'], 12)
+            self.assertEqual(dispatched['inputs']['ai_slots'], 3)
             self.assertEqual(dispatched['inputs']['framework_ref'], 'f' * 40)
         regression.current_batch(root, 1, self.config['paths']['results'])
         self.assertTrue((root / 'first-batch-calibration.json').exists())

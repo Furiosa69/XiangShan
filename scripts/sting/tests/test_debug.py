@@ -271,7 +271,7 @@ class DebugEntryTests(unittest.TestCase):
     def test_cli_concurrency_is_independent_of_count_and_legacy_limits(self):
         for flags, expected in [([], (0, 0)), (['--slots', '32'], (32, 0)),
                                 (['--replay-slots', '12'], (0, 12)),
-                                (['--slots', '32', '--replay-slots', '12'], (32, 12))]:
+                                (['--slots', '32', '--replay-slots', '12', '--ai-slots', '7'], (32, 12))]:
             argv = ['debug.py', 'run', '--num', '100', '--selection', 'random', *flags]
             with self.subTest(flags=flags), patch.object(sys, 'argv', argv), \
                     patch.object(debug, 'load_profile'), \
@@ -279,6 +279,7 @@ class DebugEntryTests(unittest.TestCase):
                 self.assertEqual(debug.main(), 0)
                 args = dispatch.call_args.args[0]
                 self.assertEqual((args.slots, args.replay_slots), expected)
+                self.assertEqual(args.ai_slots, 7 if '--ai-slots' in flags else 2)
                 self.assertEqual(args.total, 100)
 
     def test_run_validates_profile_then_dispatches_five_cases(self):
@@ -362,10 +363,22 @@ class DebugEntryTests(unittest.TestCase):
         directory.mkdir()
         regression.write_json(directory / 'config.json', self.config)
         with patch.object(regression, 'diagnose', return_value=0) as diagnose:
-            self.assertEqual(debug.run(self.arguments(diagnose_only=True, run_dir=str(directory), replay_slots=17)), 0)
+            self.assertEqual(debug.run(self.arguments(diagnose_only=True, run_dir=str(directory), replay_slots=17, ai_slots=3)), 0)
         self.assertEqual(diagnose.call_args.kwargs['replay_slots'], 17)
+        self.assertEqual(diagnose.call_args.kwargs['ai_slots'], 3)
         self.assertEqual(diagnose.call_args.args, (directory,))
         self.assertTrue(diagnose.call_args.kwargs['allow_incomplete'])
+
+    def test_resume_ci_uses_original_source_roots(self):
+        directory = self.state / 'ci-run'
+        ci = directory / '.sting/ci'
+        ci.mkdir(parents=True)
+        regression.write_json(ci.parent / 'config.json', self.config)
+        regression.write_json(ci / 'build-identity.json', {})
+        with patch.object(debug, 'bind_sources') as bind, patch.object(regression, 'diagnose', return_value=0):
+            self.assertEqual(debug.run(self.arguments(diagnose_only=True, run_dir=str(directory),
+                                                       reuse_replay=True)), 0)
+        bind.assert_called_once_with(ci)
 
     def test_reuse_replay_only_retries_ai_with_existing_build_and_saved_records(self):
         directory = self.state / 'saved-wave-run'

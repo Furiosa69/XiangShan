@@ -172,7 +172,10 @@ def run(arguments):
         directory = (Path(arguments.run_dir).resolve() if arguments.run_dir else
                      Path(regression.load(STATE / 'latest-run.json')['run_dir']))
         print(f'只分析已保存的测试记录，不领取新用例：{directory}', flush=True)
-        config = regression.load(regression.state_directory(directory) / 'config.json')
+        state = regression.state_directory(directory)
+        config = regression.load(state / 'config.json')
+        if (state / 'ci/build-identity.json').is_file():
+            bind_sources(state / 'ci')
         if getattr(arguments, 'backend', None) and arguments.backend != config['simulation']['backend']:
             raise ValueError('requested backend differs from the frozen run')
         config['ai'] = ai_adapter.runtime_settings(config['ai'])
@@ -182,6 +185,7 @@ def run(arguments):
             regression.write_json(ai_override, config)
             return regression.diagnose(directory, allow_incomplete=True,
                                        ai_config=str(ai_override), replay_slots=getattr(arguments, 'replay_slots', 0),
+                                       ai_slots=getattr(arguments, 'ai_slots', regression.DEFAULT_AI_SLOTS),
                                        reuse_replay=getattr(arguments, 'reuse_replay', False))
     if arguments.run_dir:
         raise ValueError('--run-dir requires --diagnose-only')
@@ -228,6 +232,7 @@ def run(arguments):
     print(f'本次测试与 AI 报告目录：{directory}', flush=True)
     dispatch = argparse.Namespace(command='start', config=str(path), queue=token, num=arguments.num,
                                   slots=getattr(arguments, 'slots', 0), replay_slots=getattr(arguments, 'replay_slots', 0),
+                                  ai_slots=getattr(arguments, 'ai_slots', regression.DEFAULT_AI_SLOTS),
                                   total=arguments.num, selection=arguments.selection,
                                   selection_seed=arguments.selection_seed)
     try:
@@ -260,6 +265,7 @@ def main():
     start.add_argument('--num', type=regression.positive, default=5)
     regression.add_slots_argument(start)
     regression.add_slots_argument(start, replay=True)
+    regression.add_ai_slots_argument(start)
     start.add_argument('--selection', choices=['smallest', 'random'])
     start.add_argument('--selection-seed', type=regression.nonnegative, default=1)
     start.add_argument('--stop-after-failures', type=regression.nonnegative, default=0,
@@ -446,12 +452,14 @@ def run_targeted(arguments):
     print(f'ELF SHA256：{regression.digest(image)}；后端：{backend}；线程：{threads}', flush=True)
     print(f'差分：--diff {nemu["path"]}；NEMU SHA256：{nemu["sha256"]}' if nemu else
           '差分：--no-diff（仅自检）', flush=True)
+    managed = bool(arguments.ci_results and os.environ.get('STING_CI'))
     result = regression.dispatch_queue(argparse.Namespace(command='start', config=str(state / 'config.json'),
                                   queue=run_id, num=1, total=1, selection='all',
-                                  selection_seed=0, stop_after_failures=None))
-    if arguments.ci_results and os.environ.get('STING_CI'):
+                                  selection_seed=0, stop_after_failures=None), ci=managed)
+    if managed:
         preserve_waves(result_root)
-        count_summary(result_root, 'failure' if result else 'success')
+        status = count_summary(result_root, 'failure' if result else 'success')
+        return int(status not in CI_COMPLETED)
     return result
 
 
@@ -1577,12 +1585,16 @@ def collect_saved(directory, config):
     directory = regression.state_directory(directory)
     candidates = [path for path in [directory / 'diagnosis.json', directory / 'diagnosis.partial.json']
                   if path.is_file() and not path.is_symlink()]
+    # An interrupted first diagnosis may have durable waves but no final report yet.
+    checkpoint = directory / 'replay-checkpoint.json'
+    if not candidates and checkpoint.is_file() and not checkpoint.is_symlink():
+        candidates.append(checkpoint)
     if not candidates:
         raise ValueError('no saved diagnosis/replay evidence exists; no EMU was run')
     report_path = max(candidates, key=lambda path: path.stat().st_mtime_ns)
     if report_path.stat().st_size > 32 * 1024 ** 2:
         raise ValueError('saved diagnosis exceeds 32 MiB')
-    saved = regression.load(report_path).get('replay', {})
+    saved = regression.load(report_path).get('cases' if report_path == checkpoint else 'replay', {})
     backend = config['simulation']['backend']
     profile_path = config['simulation'].get('build_profile') or replay_settings(config)['profiles'].get(backend)
     if not profile_path:
@@ -1610,6 +1622,9 @@ def collect_saved(directory, config):
             if not isinstance(wave, dict):
                 raise ValueError('saved captured replay has no waveform')
             path = Path(wave.get('path', ''))
+            if (report_path == checkpoint and
+                    not path.resolve().is_relative_to((directory / 'replay-checkpoints' / record['id']).resolve())):
+                raise ValueError('saved waveform outside the case checkpoint')
             if (path.is_symlink() or not path.is_file() or wave.get('format') not in ['fst', 'vcd'] or
                     path.suffix != '.' + wave['format'] or path.stat().st_size != wave.get('bytes') or
                     path.stat().st_size > 1024 ** 3 or ai_adapter.digest(path) != wave.get('sha256')):
@@ -2429,6 +2444,13 @@ def render_report(text, record, facts, assessment, available, logs_only, inspect
              '- 结论边界：联合核对日志、匹配源码与可用波形；源码缺陷、用例归因、修复验证分别判断。',
              '- 契约：`sting-debug-v1`；`pending_human_review`；原仓库未改动，隔离复测状态见下文。',
              '- 身份、原始日志位置、逐项工具证据和完整缺项：`evidence.json`。']
+    if check := facts.get('no_diff'):
+        lines.append(f'- 关闭差分复测 `--no-diff` 的结果为 `{check["status"]}`。'
+                     '复测只检查用例自检，保留原始差分失败。')
+        if check.get('log_path'):
+            lines.append(f'- 复测日志 `{check["log_path"]}`。')
+        elif check.get('error') or check.get('log_excerpt'):
+            lines.append('- 复测未完成。' + (check.get('error') or check['log_excerpt'])[:300])
     if available:
         replay = facts['replay']
         signature = replay.get('failure_signature_check') or {}
@@ -2448,7 +2470,9 @@ def render_report(text, record, facts, assessment, available, logs_only, inspect
         names = dict(timeout='接口请求超时', connection_error='接口连接失败',
                      model_not_found='当前接口或账号组不提供所配置的模型，请核对模型名及访问权限',
                      http_error='接口返回 HTTP 错误', invalid_json_response='接口返回非 JSON 响应',
-                     invalid_response='接口响应不符合限制', case_deadline_exceeded='单例诊断总时限已到')
+                     response_too_large='接口响应超过 4 MiB 上限', incomplete_response='接口响应传输中断',
+                     invalid_response_encoding='接口响应编码无效', invalid_response='接口响应无效，详见 evidence.json',
+                     case_deadline_exceeded='单例诊断总时限已到')
         reason = names.get(failure.get('kind'), '取证或模型处理未完成，原始详细记录见 evidence.json')
         status = failure.get('http_status')
         if type(status) is int and 100 <= status <= 599:
@@ -2464,47 +2488,108 @@ def render_report(text, record, facts, assessment, available, logs_only, inspect
     return body.rstrip() + '\n\n' + '\n'.join(lines) + '\n'
 
 
+def stage_case(entry, staging, published, minimum_free_gib):
+    source = Path(entry['directory'])
+    target = staging / source.name
+    target.mkdir()
+    for path in source.iterdir():
+        destination = target / path.name
+        if path.name == 'repro':
+            facts = entry['facts']
+            files = {**facts['reproduction']['files'], **facts.get('repair', {}).get('files', {})}
+            materialize(path, destination, files, published, minimum_free_gib)
+            continue
+        if path.suffix in ['.fst', '.vcd']:
+            if shutil.disk_usage(target).free < path.stat().st_size + minimum_free_gib * 1024 ** 3:
+                raise RuntimeError('insufficient shared disk space to preserve waveform')
+        shutil.copy2(path, destination)
+        if path.suffix in ['.fst', '.vcd']:
+            expected = entry['facts']['replay']['waveform']['sha256']
+            if destination.is_symlink() or ai_adapter.digest(destination) != expected:
+                raise RuntimeError('shared waveform identity changed during delivery')
+
+
+def delivery_history(directory):
+    history = regression.state_directory(directory)
+    if history == directory:
+        history = directory / '.diagnosis-history'
+    else:
+        history = history / 'history'
+    history.mkdir(exist_ok=True)
+    return history / ('failures-' + uuid.uuid4().hex[:12])
+
+
+def publish_case(directory, entry, published, floor):
+    """Stage one case on the destination filesystem before exposing it to readers."""
+    cases = directory / 'failures'
+    if cases.is_symlink():
+        raise ValueError('invalid shared failures directory')
+    cases.mkdir(mode=0o700, exist_ok=True)
+    target = cases / Path(entry['directory']).name
+    with tempfile.TemporaryDirectory(prefix='.failures-', dir=directory) as temporary:
+        stage = Path(temporary)
+        stage_case(entry, stage, published, floor)
+        previous = None
+        if target.exists() or target.is_symlink():
+            previous = delivery_history(directory) / target.name
+            previous.parent.mkdir()
+            target.rename(previous)
+        try:
+            (stage / target.name).rename(target)
+        except BaseException:
+            if previous:
+                previous.rename(target)
+            raise
+        # Reuse verified baseline files across cases after the staging directory moves.
+        for key in entry['facts'].get('reproduction', {}).get('files', {}).items():
+            path = published.get(key)
+            if path is not None and path.is_relative_to(stage):
+                published[key] = cases / path.relative_to(stage)
+
+
+def publish_repair(directory, target, repair, floor):
+    """Add only the verified repair files, then update the report that links to them."""
+    case = directory / 'failures' / target.name
+    if case.parent.is_symlink() or case.is_symlink() or (case / 'repro').is_symlink():
+        raise ValueError('invalid shared repair directory')
+    with tempfile.TemporaryDirectory(prefix='.repair-', dir=case) as temporary:
+        stage = Path(temporary)
+        if repair['files']:
+            materialize(target / 'repro', stage / 'repro', repair['files'], {}, floor, append=True)
+            for path in (stage / 'repro').iterdir():
+                path.rename(case / 'repro' / path.name)
+        for name in ('evidence.json', 'analysis.md'):
+            shutil.copy2(target / name, stage / name)
+            (stage / name).replace(case / name)
+
+
 def publish(directory, root, entries, complete, snapshot, secret, minimum_free_gib=1):
     staging = Path(tempfile.mkdtemp(prefix='.failures-', dir=directory))
     published = {}
     try:
         for entry in entries:
-            source = Path(entry['directory'])
-            target = staging / source.name
-            target.mkdir()
-            for path in source.iterdir():
-                destination = target / path.name
-                if path.name == 'repro':
-                    facts = entry['facts']
-                    files = {**facts['reproduction']['files'], **facts.get('repair', {}).get('files', {})}
-                    materialize(path, destination, files, published, minimum_free_gib)
-                    continue
-                if path.suffix in ['.fst', '.vcd']:
-                    if shutil.disk_usage(target).free < path.stat().st_size + minimum_free_gib * 1024 ** 3:
-                        raise RuntimeError('insufficient shared disk space to preserve waveform')
-                shutil.copy2(path, destination)
-                if path.suffix in ['.fst', '.vcd']:
-                    expected = entry['facts']['replay']['waveform']['sha256']
-                    if destination.is_symlink() or ai_adapter.digest(destination) != expected:
-                        raise RuntimeError('shared waveform identity changed during delivery')
+            stage_case(entry, staging, published, minimum_free_gib)
     except BaseException:
         shutil.rmtree(staging)
         raise
     destination = directory / 'failures'
     if destination.exists() or destination.is_symlink():
-        history = regression.state_directory(directory)
-        if history == directory:
-            history = directory / '.diagnosis-history'
-        else:
-            history = history / 'history'
-        history.mkdir(exist_ok=True)
-        destination.rename(history / ('failures-' + uuid.uuid4().hex[:12]))
+        destination.rename(delivery_history(directory))
     staging.rename(destination)
+    return write_readme(directory, entries, complete, snapshot, secret)
+
+
+def write_readme(directory, entries, complete, snapshot, secret, *, live_total=None):
+    waves = sum(entry['waveform_status'] == 'captured' for entry in entries)
+    if live_total is not None:
+        pending = sum(entry['facts']['repair']['status'] == 'pending' for entry in entries)
+        summary = f'- 诊断进行中，已发布 {len(entries)}/{live_total} 例，已保存 {waves} 份波形，待验证修复 {pending} 例。'
+    else:
+        summary = (f'- 已保存非 PASS 用例：{len(entries)}；波形：{waves}；'
+                   f'证据交付：{"齐全，仍待人工复核" if complete else "不完整，详见各例说明"}。')
     lines = ['# STING 逐例诊断', '',
-             f'- 运行：`{directory.name}`',
+             f'- 运行：`{directory.name}`', summary,
              '- 波形以真实文件保存在共享目录的逐例文件夹，不依赖采集服务器的本地路径。',
-             f'- 已保存非 PASS 用例：{len(entries)}；波形：{sum(entry["waveform_status"] == "captured" for entry in entries)}；'
-             f'证据交付：{"齐全，仍待人工复核" if complete else "不完整，详见各例说明"}。',
              '- 在每例 `analysis.md` 的“测试环境与复现”中查看原测文件副本、校验值与命令。'
              '复现材料不完整的用例数为 ' + str(sum(
                  entry['facts'].get('reproduction', {}).get('status') == 'incomplete' for entry in entries)) + '。',
@@ -2514,8 +2599,8 @@ def publish(directory, root, entries, complete, snapshot, secret, minimum_free_g
              ('- 队列状态、构建身份和机器可读报告保留在隐藏目录 `.sting/`；不应手动删除。' if
               regression.state_directory(directory) != directory else
               '- 机器可读身份和队列状态保留在本轮结果目录中；旧布局可离线整理到 `.sting/`。'), '',
-             '| 用例 | 原始结果 | 波形模式 | 波形状态 | AI 建议 | 证据检查 |',
-             '|---|---|---|---|---|---|']
+             '| 用例 | 原始结果 | 关闭差分复测 | 波形模式 | 波形状态 | AI 建议 | 证据检查 | 修复验证 |',
+             '|---|---|---|---|---|---|---|---|']
     if {'total', 'completed', 'passed'} <= snapshot.keys():
         lines.insert(3, f'- 全局进度 {snapshot["completed"]}/{snapshot["total"]}，'
                         f'PASS {snapshot["passed"]}，非 PASS {snapshot["completed"] - snapshot["passed"]}。')
@@ -2523,25 +2608,34 @@ def publish(directory, root, entries, complete, snapshot, secret, minimum_free_g
         name = Path(entry['directory']).name
         label = entry['path'].replace('|', '\\|').replace('\n', ' ')
         mode = entry['facts']['replay'].get('capture_mode', '未采集') if entry['facts']['replay'] else '未采集'
-        lines.append(f'| [{label}](failures/{name}/analysis.md) | {entry["status"]} | {mode} | '
-                     f'{entry["waveform_status"]} | {"已生成" if entry["diagnosis_generated"] else "未获得"} | '
-                     f'{"交付齐全，待复核" if entry["complete"] else "源码已读，用例关联未闭合" if entry["evidence_inspected"] else "不完整"} |')
+        check = entry['facts'].get('no_diff', {}).get('status', '未执行')
+        ai = '分析失败' if entry['facts'].get('adapter_error') else '已生成' if entry['diagnosis_generated'] else '未获得'
+        repair = entry['facts'].get('repair', {}).get('status', 'not_run')
+        lines.append(f'| [{label}](failures/{name}/analysis.md) | {entry["status"]} | {check} | {mode} | '
+                     f'{entry["waveform_status"]} | {ai} | '
+                     f'{"交付齐全，待复核" if entry["complete"] else "源码已读，用例关联未闭合" if entry["evidence_inspected"] else "不完整"} | '
+                     f'{repair} |')
     if snapshot.get('not_finished'):
         lines += ['', f'另有 {snapshot["not_finished"]} 例尚未完成；这里只展示当前已保存的非 PASS 结果。']
     lines += ['', f'共享交付目录：`{directory / "failures"}`。', '']
     readme = directory / 'README.md'
     temporary = directory / ('.README-' + uuid.uuid4().hex + '.tmp')
-    temporary.write_text(ai_adapter.redact('\n'.join(lines), secret))
-    temporary.replace(readme)
-    print(f'逐例诊断目录：{destination}；阅读入口：{readme}', flush=True)
+    try:
+        temporary.write_text(ai_adapter.redact('\n'.join(lines), secret))
+        temporary.replace(readme)
+    finally:
+        temporary.unlink(missing_ok=True)
+    if live_total is None:
+        print(f'逐例诊断目录：{directory / "failures"}；阅读入口：{readme}', flush=True)
     return readme
 
 
-def export(directory, groups, diagnoses, config, context, snapshot=None, replay_evidence=None, *, verify_fixes=False):
+def export(directory, groups, diagnoses, config, context, snapshot=None, replay_evidence=None, *,
+           verify_fixes=False, analyze=None):
     directory = regression.state_directory(directory)
     public = regression.output_directory(directory)
     members = {member: group['fingerprint'] for group in groups for member in group['members']}
-    reports = {item['fingerprint']: item for item in diagnoses}
+    checks = regression.load(directory / 'no-diff.json') if (directory / 'no-diff.json').is_file() else {}
     scratch = config.get('paths', {}).get('scratch')
     storage = (regression.local_scratch(scratch, config.get('resources', {}).get('minimum_disk_free_gib', 1))
                if scratch else Path('/tmp'))
@@ -2551,17 +2645,17 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
     failures = root / 'failures'
     failures.mkdir()
     logs_only = (bool(config.get('simulation', {}).get('build_profile')) and not replay_settings(config)['enabled'])
-    entries = []
-    copies = {}
-    seen = set()
+    copies, published, ready = {}, {}, {}
+    pending_repairs = []
+    cases = {}
+    floor = config.get('resources', {}).get('minimum_disk_free_gib', 1)
     artifacts_path = directory / 'artifacts.json'
     artifacts = json.loads(artifacts_path.read_text()) if artifacts_path.is_file() else None
     secret = os.environ.get(config['ai'].get('api_key_env', 'SUB2API_API_KEY'), '')
     for record, record_path in failure_records(directory):
         identity = (record['id'], record['path'])
-        if identity in seen:
+        if record['id'] in cases:
             raise ValueError('duplicate failure in delivery')
-        seen.add(identity)
         basename = Path(record['path']).name
         stem = re.sub(r'\.elf(?:\.zst)?$', '', basename)
         safe = re.sub(r'[^A-Za-z0-9_.-]', '_', stem)[:64].strip('.') or 'case'
@@ -2570,8 +2664,10 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
             suffix = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
             target = failures / f'{safe}-{suffix}'
         target.mkdir()
+        cases[record['id']] = (record, record_path, target)
+
+    def prepare_case(record, record_path, target, diagnosis):
         fingerprint = members.get(record['id'])
-        diagnosis = reports.get(fingerprint, {})
         evidence = (replay_evidence or {}).get(record['id'], {})
         wave = evidence.get('waveform')
         wave_error = evidence.get('error') or (evidence.get('attempts', [{}]) or [{}])[-1].get(
@@ -2631,7 +2727,10 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
                 request_failed=(bundle or {}).get('status') == 'request_failed')
         text = ai_adapter.delivery_text(text)
         facts = dict(run=public.name, record_path=str(record_path), execution=context(record),
-                     category_hint=record.get('category'), classification_confirmed=False,
+                     category_hint=record.get('category'), classification_confirmed=record.get('classification_confirmed') is True,
+                     ai_generated=bool(config['ai'].get('enabled') and diagnosis.get('diagnosis') and 'error' not in diagnosis),
+                     ci_hint=ci_hint(text), waveform_status='not_requested' if logs_only else
+                     'captured' if available else 'unavailable',
                      input_sha256=record.get('input_sha256'), dut=config['dut'],
                      artifacts=artifacts, configured_simulation=config.get('simulation'),
                      configured_seed=config.get('execution', {}).get('seed'),
@@ -2641,60 +2740,112 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         execution = config.get('execution', {})
         facts['shared_case'] = str((public / 'failures' / target.name).absolute())
         facts['diff_enabled'] = execution.get('diff', True)
+        if record['id'] in checks:
+            facts['no_diff'] = checks[record['id']]
         facts['limits'] = dict(ram_bytes=execution.get('memory_bytes', '未知'),
                                instructions=execution.get('instr_cap', execution.get('max_instr', '未知')),
                                seconds=execution.get('timeout_seconds', '未知'))
         facts['reproduction'] = deliver(directory, target, config, artifacts, record, copies)
-        facts['repair'] = verify_repair(
-            target, config, record, diagnosis, facts['reproduction'], inspected,
-            verify_fixes, Path(facts['shared_case']) / 'repro')
-        if verify_fixes and diagnosis.get('scope') == 'case':
-            diagnosis['repair'] = facts['repair']
         facts['analysis_elapsed_seconds'] = diagnosis.get('analysis_elapsed_seconds')
         facts['adapter_metadata'] = diagnosis.get('adapter_metadata')
         facts['diagnostic_delivery_errors'] = diagnostic_errors
         facts['replay_diagnostic_files'] = sorted(path.name for path in target.glob('attempt-*-*.json*'))
         facts['adapter_status'] = (bundle or {}).get('status')
-        facts['request_failure'] = next((item for item in reversed((bundle or {}).get('request_trace') or [])
-                                         if item.get('outcome') == 'failed'), None)
+        requests = (bundle or {}).get('request_trace') or []
+        facts['request_failure'] = requests[-1] if requests and requests[-1].get('outcome') == 'failed' else None
         facts['evidence_assessment'] = assessment
         facts['differences'] = ai_adapter.register_differences(record.get('evidence', ''))
         facts['original_evidence'] = record.get('evidence', '')
         evidence_bundle = dict(bundle or {}, case_facts=facts)
-        (target / 'evidence.json').write_text(ai_adapter.redact(
-            json.dumps(evidence_bundle, ensure_ascii=False, indent=2), secret) + '\n')
-        text = render_report(text, record, facts, assessment, available, logs_only, inspected,
-                             causal_complete, diagnosis.get('error'))
-        (target / 'analysis.md').write_text(ai_adapter.redact(text, secret) + '\n')
+
+        def write_report():
+            (target / 'evidence.json').write_text(ai_adapter.redact(
+                json.dumps(evidence_bundle, ensure_ascii=False, indent=2), secret) + '\n')
+            report = render_report(text, record, facts, assessment, available, logs_only, inspected,
+                                   causal_complete, diagnosis.get('error'))
+            (target / 'analysis.md').write_text(ai_adapter.redact(report, secret) + '\n')
+
+        def verify():
+            facts['repair'] = verify_repair(
+                target, config, record, diagnosis, facts['reproduction'], inspected,
+                verify_fixes, Path(facts['shared_case']) / 'repro')
+            if verify_fixes and diagnosis.get('scope') == 'case':
+                diagnosis['repair'] = facts['repair']
+            write_report()
+
+        # Long isolated builds must not hold up publication of other AI results.
+        if analyze and verify_fixes and '```sting-fix' in text and 'error' not in diagnosis:
+            facts['repair'] = dict(status='pending', files={}, reason='等待核对修复候选，核验通过后将隔离编译并复测原例')
+            pending_repairs.append((target, verify, facts))
+            write_report()
+        else:
+            verify()
         if not available and not logs_only:
             (target / 'waveform-unavailable.md').write_text(ai_adapter.redact(
                 '本例没有可交付的对应波形：' + wave_error + '\n需要同一输入哈希、seed、EMU/NEMU 身份'
                 '和明确后端/线程的有界复现；不能用其它用例的波形替代。\n', secret))
-        entries.append(dict(id=record['id'], path=record['path'], status=record['status'],
-                            directory=str(target), waveform_status='not_requested' if logs_only else
-                            'captured' if available else 'unavailable',
-                            analysis_status='case_analysis' if diagnosis.get('scope') == 'case' else 'group_or_unavailable',
-                            evidence_inspected=inspected,
-                            causal_chain_complete=assessment.get('causal_chain_complete', False),
-                            diagnosis_generated=bool(diagnosis.get('diagnosis')),
-                            facts=facts,
-                            complete=facts['reproduction']['status'] != 'incomplete' and (logs_only or available)
-                            and 'error' not in diagnosis and bool(diagnosis.get('diagnosis'))
-                            and diagnosis.get('scope') == 'case' and config['ai'].get('enabled', False)
-                            and inspected and causal_complete))
+        execution_complete = (facts['reproduction']['status'] != 'incomplete' and (logs_only or available)
+                              and 'error' not in diagnosis and bool(diagnosis.get('diagnosis'))
+                              and diagnosis.get('scope') == 'case' and config['ai'].get('enabled', False)
+                              and inspected)
+        return dict(id=record['id'], path=record['path'], status=record['status'],
+                    directory=str(target), waveform_status=facts['waveform_status'],
+                    analysis_status='case_analysis' if diagnosis.get('scope') == 'case' else 'group_or_unavailable',
+                    evidence_inspected=inspected,
+                    causal_chain_complete=assessment.get('causal_chain_complete', False),
+                    diagnosis_generated=bool(diagnosis.get('diagnosis')),
+                    facts=facts,
+                    execution_complete=execution_complete, complete=execution_complete and causal_complete)
+
+    def update_index():
+        entries = [ready[key] for key in cases if key in ready]
+        write_readme(public, entries, False, snapshot or {}, secret, live_total=len(cases))
+
+    def emit(key, diagnosis):
+        entry = prepare_case(*cases[key], diagnosis)
+        ready[key] = entry
+        if analyze:
+            publish_case(public, entry, published, floor)
+            update_index()
+
+    def on_result(item):
+        for key in item['members']:
+            if key in cases:
+                emit(key, item)
+
+    if analyze:
+        if not (public / 'README.md').exists():
+            update_index()
+        analyze(on_result)
+    # Offline exports and cases skipped by the adapter still need a per-case report.
+    reports = {item['fingerprint']: item for item in diagnoses}
+    for key in cases:
+        if key not in ready:
+            emit(key, reports.get(members.get(key), {}))
+    for target, verify, facts in pending_repairs:
+        if regression.STOP.is_set():
+            break
+        verify()
+        publish_repair(public, target, facts['repair'], floor)
+        update_index()
+    entries = [ready[key] for key in cases]
     threshold_drained = ((snapshot or {}).get('stop_reason') == 'failure_limit' and
                          (snapshot or {}).get('unfinished') == 0)
-    complete = (all(entry['complete'] for entry in entries) and
-                (not (snapshot or {}).get('not_finished', 0) or threshold_drained))
+    drained = not (snapshot or {}).get('not_finished', 0) or threshold_drained
+    complete = drained and all(entry['complete'] for entry in entries)
+    execution_complete = drained and all(entry['execution_complete'] for entry in entries)
     index = dict(run=public.name, status='pending_human_review', complete=complete,
                  snapshot=snapshot or {},
                  nonpass_count=len(entries), entries=entries,
                  limitation='Capture is not causal proof. Original failure states are preserved; missing evidence is explicit.')
     (root / 'index.json').write_text(ai_adapter.redact(json.dumps(index, ensure_ascii=False, indent=2), secret) + '\n')
-    readme = publish(public, root, entries, complete, snapshot or {}, secret,
-                     config.get('resources', {}).get('minimum_disk_free_gib', 1))
+    if analyze and entries:
+        readme = write_readme(public, entries, complete, snapshot or {}, secret)
+    else:
+        readme = publish(public, root, entries, complete, snapshot or {}, secret, floor)
     return dict(root=str(root), index=str(root / 'index.json'), readme=str(readme),
-                cases=str(public / 'failures'), nonpass_count=len(entries), complete=complete)
+                cases=str(public / 'failures'), nonpass_count=len(entries), complete=complete,
+                execution_complete=execution_complete)
 
 
 def organize(directory):
@@ -2719,7 +2870,7 @@ def organize(directory):
                      'auto-diagnosis.complete.json', 'claims', 'config.json', 'diagnosis.json',
                      'diagnosis.partial.json', 'diagnosis.lock', 'diagnosis-progress.json',
                      'filelist.original.txt', 'initializing', 'initialization-error.json',
-                     'manifest.json', 'manifest.txt', 'ready.json', 'sessions']
+                     'manifest.json', 'manifest.txt', 'ready.json', 'sessions', 'no-diff.json', 'no-diff']
             for name in names:
                 incoming = public / name
                 if incoming.exists():
@@ -2945,7 +3096,8 @@ def static_ci(action):
             result = regression.summarize(directory)
             slots = regression.nonnegative(os.environ.get('STING_SLOTS', '0'))
             replay_slots = regression.nonnegative(os.environ.get('STING_REPLAY_SLOTS', '0'))
-            diagnosed = regression.diagnose(directory, replay_slots=replay_slots) == 0
+            ai_slots = regression.positive(os.environ.get('STING_AI_SLOTS', str(regression.DEFAULT_AI_SLOTS)))
+            diagnosed = regression.diagnose(directory, replay_slots=replay_slots, ai_slots=ai_slots) == 0
             if managed:
                 preserve_waves(directory)
         except Exception:
@@ -2955,7 +3107,7 @@ def static_ci(action):
                 regression.aggregate_batches(root)
             raise
         if managed:
-            count_summary(directory, 'success' if diagnosed and result['ok'] else 'failure')
+            status = count_summary(directory, 'success' if diagnosed else 'failure', batch=result)
         if root:
             aggregate = regression.aggregate_batches(root)
             if int(os.environ.get('STING_BATCH_INDEX', '0')) == 0:
@@ -2966,15 +3118,18 @@ def static_ci(action):
                     concurrency_utilization=result['concurrency_utilization'],
                     note='observed first-batch throughput; frozen conservative batch sizes remain bounded',
                     summarized_batches=aggregate['finished_batches']))
-        if not result['ok'] or not diagnosed:
+        if managed and status not in CI_COMPLETED:
             return 1
+        if not result['ok'] or not diagnosed:
+            # Keep the full-run gate: findings stop continuation even when the CI job succeeded.
+            return 0 if managed else 1
         next_index = os.environ.get('STING_NEXT_INDEX')
         if root and next_index:
             payload = dict(ref=os.environ['GITHUB_REF_NAME'], inputs=dict(
                 mode='full', batch_root=root.name if managed else root, batch_index=next_index,
                 servers=os.environ.get('STING_SERVERS', ''), build_host=os.environ.get('STING_BUILD_HOST', ''),
                 diagnosis_host=os.environ.get('STING_DIAGNOSIS_HOST', ''), slots=slots, replay_slots=replay_slots,
-                framework_ref=os.environ.get('STING_FRAMEWORK_REF', os.environ['GITHUB_SHA'])))
+                ai_slots=ai_slots, framework_ref=os.environ.get('STING_FRAMEWORK_REF', os.environ['GITHUB_SHA'])))
             subprocess.run(['gh', 'api', '--method', 'POST',
                             f'repos/{os.environ["GITHUB_REPOSITORY"]}/actions/workflows/sting-regression.yml/dispatches',
                             '--input', '-'], input=json.dumps(payload), text=True, check=True)
@@ -3717,7 +3872,7 @@ def worker(arguments):
     if not any(server['name'].split('.')[0] == actual for server in config['servers']):
         raise ValueError('runner is not in the configured server list')
     regression.queue_preflight(runtime)
-    return regression.run_queue(queue, runtime, 0, slots=config['execution'].get('slots', 0))
+    return regression.run_queue(queue, runtime, 0, slots=config['execution'].get('slots', 0), ci=True)
 
 
 def preserve_waves(directory):
@@ -3758,33 +3913,229 @@ def diagnose_ci(arguments):
     if regression.digest(config['paths']['nemu']) != identity['artifacts']['nemu']['sha256']:
         raise ValueError('NEMU changed after build')
     try:
-        return regression.diagnose(directory, allow_incomplete=True, replay_slots=config['replay'].get('slots', 0))
+        return regression.diagnose(directory, allow_incomplete=True, replay_slots=config['replay'].get('slots', 0),
+                                   ai_slots=getattr(arguments, 'ai_slots', regression.DEFAULT_AI_SLOTS))
     finally:
         preserve_waves(directory)
 
 
-def count_summary(directory, status):
-    """Only fixed status values and integer counts may cross the GitHub summary boundary."""
+CI_LABELS = {
+    'success': 'All Passed', 'issues': 'Issues Found', 'threshold': 'Threshold Reached',
+    'failure': 'Infrastructure Error', 'incomplete': 'Incomplete', 'cancelled': 'Cancelled',
+}
+CI_COMPLETED = {'success', 'issues', 'threshold'}
+
+
+def ci_warning(failed, threshold):
+    # Raw process output stays in ci.log. Only this fixed text and the count go to Actions.
+    if os.environ.get('GITHUB_OUTPUT'):
+        label = CI_LABELS['threshold' if threshold else 'issues']
+        ci_output('sting_warning', f'{label} · Non-PASS {int(failed)}')
+
+
+# The Actions page can be public. Only publish fixed labels, numbers and opaque case IDs.
+CI_CATEGORIES = {'rtl': 'RTL 错误', 'sting': '疑似 STING', 'nemu': 'NEMU 问题',
+                 'environment': '环境错误', 'unknown': '待确认'}
+CI_REASONS = {
+    'translation': '地址翻译或权限检查差异', 'trap': '异常处理差异', 'arithmetic': '运算结果差异',
+    'memory': '访存结果差异', 'reference': '参考模型或配置差异', 'test': '测试前提或判据待核验',
+    'sync': '疑似缺少地址翻译同步', 'resource': '运行资源或依赖异常',
+    **{'pte_' + bit: f'清除当前代码页 PTE 的 {bit} 位后疑似缺少翻译同步' for bit in 'VRWXUAD'},
+}
+CI_AI_ERRORS = {'invalid_ai_output': 'AI 输出格式异常', 'request_failed': 'AI 接口响应异常'}
+
+
+def ci_hint(text):
+    """A suggestion can never assert root-cause confirmation or supply public Markdown."""
+    meta = text.partition('# 其它信息')[2]
+    hints = re.findall(r'(?m)^CI_HINT=([a-z]+)/([a-zA-Z_]+)[ \t]*$', meta)
+    if 'CI_HINT=' in meta:
+        if len(hints) == 1 and meta.count('CI_HINT=') == 1 and hints[0][0] in CI_CATEGORIES:
+            return hints[0]
+        return 'unknown', ''
+    # Older five-section reports have no machine-readable classification.
+    plain = text.replace('*', '')
+    if re.search(r'优先(?:分类[为：:]?|怀疑)\s*STING', plain):
+        bits = set(re.findall(r'清(?:除)?(?:了)?[^。\n]{0,24}?\b([VRWXUAD])\s*位', plain))
+        if 'PTE' in plain and '同步' in plain and len(bits) == 1:
+            return 'sting', 'pte_' + bits.pop()
+        return 'sting', 'test'
+    return 'unknown', ''
+
+
+def ci_case_detail(path, facts):
+    wave = facts.get('waveform_status')
+    if wave is None:
+        wave = 'captured' if any((path.parent / ('waveform.' + ext)).is_file()
+                                 for ext in ('fst', 'vcd')) else 'unavailable'
+    ai_status = facts.get('adapter_status')
+    generated = facts.get('ai_generated', ai_status == 'pending_human_review')
+    ai_failed = bool(facts.get('adapter_error')) or ai_status in CI_AI_ERRORS
+    ai_ok = generated is True and facts.get('analysis_scope') == 'case' and not ai_failed
+    category, reason = 'unknown', ''
+    if ai_ok:
+        report = path.with_name('analysis.md')
+        if 'ci_hint' in facts:
+            category, reason = facts['ci_hint']
+        elif report.is_file() and not report.is_symlink():
+            category, reason = ci_hint(report.read_text())
+    repair = facts.get('repair') or {}
+    build = (repair.get('build') or {}).get('status')
+    status = repair.get('status')
+    compiled = build == 'pass' and status != 'build_failed'
+    retested = compiled and repair.get('returncode') is not None
+    passed = retested and status == 'pass' and repair['returncode'] == 0
+    return dict(category=category if category in CI_CATEGORIES else 'unknown', reason=CI_REASONS.get(reason),
+                differences=facts.get('differences'),
+                ai_error=CI_AI_ERRORS.get(ai_status, 'AI 分析失败') if ai_failed else None,
+                wave='✅' if wave == 'captured' else '❌' if wave == 'unavailable' else '➖',
+                ai='❌' if ai_failed else '✅' if ai_ok else '➖',
+                confirmed='✅' if facts.get('classification_confirmed') is True else '⏳',
+                build='✅' if compiled else '❌' if build or status == 'build_failed' else '➖',
+                test='✅' if passed else '❌' if retested else '➖')
+
+
+def ci_case_details(directory, cases):
+    """Match published evidence to original results, including interrupted diagnosis runs."""
+    public = regression.output_directory(directory)
+    root = public / 'failures'
+    details = {}
+    if not cases or not root.is_dir() or root.is_symlink():
+        return details
+    for path in root.glob('*/evidence.json'):
+        try:
+            if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+                continue
+            facts = regression.load(path)['case_facts']
+            execution = facts['execution']
+            key = execution['id']
+            record = cases.get(key)
+            if (record and facts['run'] == public.name and execution['path'] == record['path']
+                    and execution['status'] == record['status'] and key not in details):
+                details[key] = ci_case_detail(path, facts)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError, RecursionError):
+            continue
+    return details
+
+
+def ci_symptom(record, item):
+    differences = item.get('differences') or ai_adapter.register_differences(record.get('evidence') or '')
+    if any(isinstance(d, dict) and d.get('register') in ('mcause', 'scause')
+           and re.fullmatch(r'0x0*[cC]', str(d.get('reference'))) for d in differences):
+        return '取指页故障差异'
+    if differences:
+        return 'Difftest 差异'
+    return {'timeout': '执行超时', 'instr_limit': '达到指令上限', 'input_error': '输入错误',
+            'interrupted': '运行中断', 'flaky': '多次执行结果不一致'}.get(record['status'], '原因待确认')
+
+
+def ci_tables(directory, records, total, passed, failed):
+    from collections import Counter
+
+    cases = {r['id']: r for r in records if isinstance(r, dict) and r.get('status') != 'pass'
+             and all(isinstance(r.get(k), str) for k in ('id', 'path', 'status'))}
+    details = ci_case_details(directory, cases)
+    names, categories, stages = Counter(), Counter(), Counter()
+    rows = []
+    for key, record in cases.items():
+        item = details.get(key, {})
+        category = item.get('category', 'unknown')
+        reason = item.get('reason') or ci_symptom(record, item)
+        if record['status'] in ('infrastructure_error', 'memory_limit', 'disk_limit', 'log_limit'):
+            category, reason = 'environment', CI_REASONS['resource']
+        if item.get('ai_error'):
+            reason += '，' + item['ai_error']
+        name = re.fullmatch(r'([0-9]{1,12})\.elf(?:\.zst)?', Path(record['path']).name)
+        suffix = hashlib.sha256(key.encode()).hexdigest()[:10]
+        case_id = name[1] if name else 'case-' + suffix
+        names[case_id] += 1
+        categories[category] += 1
+        states = []
+        for stage in ('wave', 'ai', 'confirmed', 'build', 'test'):
+            state = item.get(stage, '⏳' if stage == 'confirmed' else '➖')
+            stages[stage] += state == '✅'
+            states.append(state)
+        label = CI_CATEGORIES[category]
+        if item.get('confirmed') != '✅' and category in ('rtl', 'nemu'):
+            label = '疑似 ' + label
+        rows.append((case_id, suffix, label, reason, *states))
+
+    categories['unknown'] += max(0, failed - len(rows))
+    counts = [total, passed, failed, *(categories[key] for key in CI_CATEGORIES)]
+    for stage in ('wave', 'ai', 'confirmed', 'test'):
+        counts.append(f'{stages[stage]}/{failed}' if failed else '➖')
+
+    def line(cells):
+        return '| ' + ' | '.join(map(str, cells)) + ' |\n'
+
+    lines = ['### 1. Overall Summary（整体测试情况）\n\n',
+             line(['测试总数', '🟢 PASS', '🔴 FAIL', *CI_CATEGORIES.values(), '波形采集', 'AI 分析成功',
+                   '根因确认', '修复复测通过']), line([':---:'] * len(counts)), line(counts),
+             '\n### 2. Failure Details（失败用例详情）\n\n',
+             line(['Case ID', '错误类型', '原因简述', '波形', 'AI 分析', '根因确认', '修复编译', '修复复测']),
+             line(['---'] * 3 + [':---:'] * 5)]
+    if not rows:
+        lines.append(line(['➖', '➖', '明细暂不可用' if failed else '无失败用例'] + ['➖'] * 5))
+    size = 0
+    for i, (name, suffix, label, reason, *states) in enumerate(sorted(rows)):
+        case_id = name if names[name] == 1 else name + '-' + suffix
+        entry = line([case_id, label, reason, *states])
+        size += len(entry.encode())
+        if size > 1000 * 1024:  # Keep the full counts and leave room for the headers and footer.
+            lines.append(f'\n另有 {len(rows) - i} 条明细，详见共享目录。\n')
+            break
+        lines.append(entry)
+    if len(rows) < failed:
+        lines.append(f'\n有 {failed - len(rows)} 个失败用例缺少逐例记录。\n')
+    lines.append('\n✅ 成功　❌ 失败　⏳ 待确认　➖ 未执行或无记录\n')
+    return ''.join(lines)
+
+
+def count_summary(directory, status, *, batch=None):
+    """Keep CI status independent of optional per-case diagnostics."""
     destination = os.environ.get('GITHUB_STEP_SUMMARY')
+    records = []
+    counts = None
     try:
-        if (regression.state_directory(directory) / 'ready.json').is_file():
-            counts = regression.SharedQueue(directory).status()
-            total, passed, failed = (counts[k] for k in ('total', 'passed', 'failed'))
+        threshold = False
+        if batch is None and (regression.state_directory(directory) / 'ready.json').is_file():
+            data = regression.SharedQueue(directory).status(failures=records if destination else None)
+            threshold = (data['stop_reason'] == 'failure_limit' and data['stop_after_failures'] > 0
+                         and data['failed'] >= data['stop_after_failures'] and not data['unfinished'])
+        elif batch is not None:
+            data = batch
+        elif (Path(directory) / 'seal.json').is_file():
+            data = regression.load(Path(directory) / 'summary.json')
         else:
-            total, passed, failed = regression.progress_counts(directory)
+            raise ValueError('missing STING test manifest')
+        total, passed = data['total'], data['passed']
+        failed = data['failed'] + data.get('input_errors', 0)
         pending = total - passed - failed
-        if status == 'success' and (failed or pending or not total):
-            status = 'failure' if failed else 'incomplete'
-        counts = f'Total {int(total)} · PASS {int(passed)} · FAIL {int(failed)} · Pending {int(pending)}'
+        if status == 'success':
+            if data.get('infrastructure_errors') or data.get('errors'):
+                status = 'failure'
+            elif total <= 0 or min(passed, failed, pending) < 0 or (pending and not threshold):
+                status = 'incomplete'
+            elif failed:
+                status = 'threshold' if threshold else 'issues'
+        counts = int(total), int(passed), int(failed)
+        if not records:
+            records = data.get('case_metrics', [])
     except (OSError, KeyError, ValueError, TypeError, RuntimeError):
-        counts = 'Counts unavailable'
         if status == 'success':
             status = 'incomplete'
-    if status not in ('success', 'failure', 'cancelled', 'skipped', 'incomplete'):
+    if status not in CI_LABELS:
         status = 'incomplete'
     if destination:
         with open(destination, 'a') as output:
-            output.write(f'## STING · {status}\n\n{counts}\n')
+            output.write(f'## STING · {CI_LABELS[status]}\n\n')
+            if counts is None:
+                output.write('Counts unavailable\n')
+            else:
+                output.write(f'Pending {int(pending)}\n\n')
+                output.write(ci_tables(directory, records, *counts))
+    if status in ('issues', 'threshold'):
+        ci_warning(failed, threshold)
     return status
 
 
@@ -3795,13 +4146,16 @@ def publish_ci(arguments):
     directory = run_directory(arguments.root)
     final = count_summary(directory, status)
     print(f'[result] {final}', flush=True)
-    return int(status == 'success' and final != 'success')
+    return int(final not in CI_COMPLETED and final != 'cancelled')
 
 
 def ci_arguments(parser):
     commands = parser.add_subparsers(dest='ci_action', required=True)
     for action in ('config', 'plan', 'run', 'finalize', 'configure'):
-        commands.add_parser(action)
+        command = commands.add_parser(action)
+        if action in ('config', 'configure'):
+            # Reject invalid dispatch inputs before compiling or running cases.
+            regression.add_ai_slots_argument(command)
     commands.add_parser('readiness')
     prefill_parser = commands.add_parser('prefill', help='seed the shared cache offline using pinned DUT submodules')
     prefill_parser.add_argument('--repository', required=True, help='GitHub owner/repository of the CI workflow')
@@ -3830,7 +4184,9 @@ def ci_arguments(parser):
     worker_parser = commands.add_parser('worker')
     worker_parser.add_argument('--root', required=True)
     worker_parser.add_argument('--server', required=True)
-    commands.add_parser('diagnose').add_argument('--root', required=True)
+    diagnose_parser = commands.add_parser('diagnose')
+    diagnose_parser.add_argument('--root', required=True)
+    regression.add_ai_slots_argument(diagnose_parser)
     publish_parser = commands.add_parser('publish')
     publish_parser.add_argument('--root', required=True)
 

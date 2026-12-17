@@ -47,6 +47,10 @@ on:
         description: Concurrent waveform replays on the diagnosis host (0 for automatic)
         type: number
         default: 0
+      ai_slots:
+        description: Concurrent AI diagnoses (positive integer, 1 for serial)
+        type: number
+        default: 2
       selection:
         description: Case selection
         type: choice
@@ -95,6 +99,9 @@ on:
       replay_slots:
         type: number
         default: 0
+      ai_slots:
+        type: number
+        default: 2
       selection:
         type: string
         default: random
@@ -107,6 +114,7 @@ on:
 
 env:
   STING_CI: '1'
+  STING_AI_SLOTS: ${{ inputs.ai_slots }}
   STING_SERVERS: ${{ inputs.servers || vars.STING_SERVERS }}
   STING_BUILD_HOST: ${{ inputs.build_host }}
   STING_DIAGNOSIS_HOST: ${{ inputs.diagnosis_host }}
@@ -141,7 +149,7 @@ jobs:
       - id: config
         env:
           STING_DUT_REF: ${{ inputs.test_branch }}
-        run: python3 scripts/sting/debug.py ci configure
+        run: python3 scripts/sting/debug.py ci configure --ai-slots "$STING_AI_SLOTS"
 
   readiness:
     needs: configure
@@ -280,11 +288,18 @@ jobs:
     steps:
       - *sting-framework
       - name: Run shared queue on assigned host
+        id: sting
         working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
           STING_SERVER: ${{ matrix.server }}
         run: python3 -u scripts/sting/debug.py ci worker --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker
+      - &sting-warning
+        name: Show STING findings
+        if: steps.sting.outputs.sting_warning
+        env:
+          STING_WARNING: ${{ steps.sting.outputs.sting_warning }}
+        run: printf '::warning title=STING::%s\n' "$STING_WARNING"
 
   diagnose:
     needs: [configure, build, test]
@@ -297,7 +312,7 @@ jobs:
         working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
-        run: python3 -u scripts/sting/debug.py ci diagnose --root "$STING_RUN_DIR" 2>&1 | python3 scripts/sting/debug.py ci log diagnose
+        run: python3 -u scripts/sting/debug.py ci diagnose --root "$STING_RUN_DIR" --ai-slots "$STING_AI_SLOTS" 2>&1 | python3 scripts/sting/debug.py ci log diagnose
 
   report:
     needs: [configure, readiness, build, test, diagnose]
@@ -307,6 +322,7 @@ jobs:
     steps:
       - *sting-framework
       - name: Publish counts and execution status
+        id: sting
         working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
@@ -314,3 +330,4 @@ jobs:
           STING_WORKER_RESULT: ${{ needs.test.result }}
           STING_DIAGNOSIS_RESULT: ${{ needs.diagnose.result }}
         run: python3 -u scripts/sting/debug.py ci publish --root "$STING_RUN_DIR" 2>&1 | python3 scripts/sting/debug.py ci log publish
+      - *sting-warning

@@ -14,6 +14,43 @@ import regression
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_interrupted_publication_keeps_completed_case_and_stable_duplicate_name(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            worker = root / '.sting/worker'
+            worker.mkdir(parents=True)
+            records = [dict(id=k, path=k + '/same.elf', status='failed', evidence=k) for k in ('a', 'b')]
+            (worker / 'records.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in records))
+            groups = [dict(fingerprint=k, members=[k]) for k in ('a', 'b')]
+            config = dict(dut={}, ai={}, paths=dict(scratch=str(root / 'scratch')))
+
+            def interrupt(on_result):
+                on_result(dict(groups[1], scope='case', error='unavailable'))
+                raise KeyboardInterrupt()
+
+            with self.assertRaises(KeyboardInterrupt):
+                debug.export(root, groups, [], config, regression.diagnosis_context, analyze=interrupt)
+            case, = (root / 'failures').iterdir()
+            self.assertTrue(case.name.startswith('same-'))
+            self.assertIn('b/same.elf', (case / 'analysis.md').read_text())
+            index = (root / 'README.md').read_text()
+            self.assertIn('已发布 1/2', index)
+            self.assertIn('分析失败', index)
+            self.assertIn(f'failures/{case.name}/analysis.md', index)
+            self.assertNotIn('a/same.elf', index)
+            self.assertFalse(list(root.glob('.failures-*')))
+
+    def test_failed_case_replacement_retains_earlier_wave_and_report(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            public, local, entry = self.publish_fixture(Path(temporary))
+            debug.publish_case(public, entry, {}, 0)
+            (local / 'waveform.fst').write_bytes(b'corrupt')
+            with self.assertRaisesRegex(RuntimeError, 'identity changed'):
+                debug.publish_case(public, entry, {}, 0)
+            self.assertEqual((public / 'failures/case/waveform.fst').read_bytes(), b'real waveform fixture')
+            self.assertEqual((public / 'failures/case/analysis.md').read_text(), 'case report')
+            self.assertFalse(list(public.glob('.failures-*')))
+
     def test_replay_links_do_not_imply_original_dynamic_identity(self):
         from test_ai_adapter import DIAGNOSIS
         replay = dict(waveform=dict(format='fst'), failure_signature_check=dict(matched=True),
@@ -98,6 +135,25 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(len(facts['differences']), 2)
             self.assertIn('internal stack', facts['adapter_error'])
 
+    def test_only_terminal_response_failures_are_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'worker').mkdir()
+            (directory / 'worker/records.jsonl').write_text(json.dumps(
+                dict(id='case', path='case.elf', status='failed', evidence='')))
+            trace = [dict(outcome='failed', kind='response_too_large')]
+            diagnoses = [dict(fingerprint='case', scope='case', error='failed',
+                              evidence_bundle=dict(status='request_failed', request_trace=trace))]
+            for recovered in (False, True):
+                if recovered:
+                    trace.append(dict(outcome='received'))
+                    diagnoses[0]['evidence_bundle']['status'] = 'invalid_ai_output'
+                result = debug.export(directory, [dict(fingerprint='case', members=['case'])], diagnoses,
+                                      dict(dut={}, ai={}), regression.diagnosis_context)
+                self.addCleanup(shutil.rmtree, result['root'])
+                report = (directory / 'failures/case/analysis.md').read_text()
+                self.assertEqual('接口响应超过 4 MiB 上限' in report, not recovered)
+
     def test_diagnostic_attachment_does_not_replace_original_result_path(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
@@ -151,6 +207,7 @@ class DeliveryTests(unittest.TestCase):
             index = json.loads(Path(exported['index']).read_text())
             self.assertEqual(index['nonpass_count'], 3)
             self.assertFalse(index['complete'])
+            self.assertFalse(exported['execution_complete'])
             targets = [Path(entry['directory']) for entry in index['entries']]
             self.assertEqual(len(set(targets)), 3)
             for target in targets:
@@ -263,6 +320,7 @@ class DeliveryTests(unittest.TestCase):
                                        diagnoses, config, regression.diagnosis_context)
             self.addCleanup(shutil.rmtree, exported['root'])
             self.assertFalse(exported['complete'])
+            self.assertTrue(exported['execution_complete'])
             target = directory / 'failures/case'
             self.assertTrue((target / 'evidence.json').is_file())
             text = (target / 'analysis.md').read_text()

@@ -100,6 +100,9 @@ int main(int argc, char **argv) {
         self.assertEqual((case / 'repro/XiangShan/src/Dut.scala').read_text(), 'object Dut')
         return report
 
+    def test_live_repair_updates_report_without_rebuilding_or_recopying_baseline(self):
+        self.verify_case(live=True)
+
     def test_export_after_original_files_changed_runs_from_verified_copies(self):
         test = self.fixture()
         directory = test.planned()
@@ -162,7 +165,7 @@ int main(int argc, char **argv) {
         args[args.index('-i') + 1] += '.zst'
         self.assertNotIn('zstd -dc', debug.reproduction_command(args, files, config))
 
-    def verify_case(self, message='HIT GOOD TRAP', reject=False, busy=False, replacement=None):
+    def verify_case(self, message='HIT GOOD TRAP', reject=False, busy=False, replacement=None, live=False):
         name = 'src/main/scala/xiangshan/Dut.scala'
         makefile = f"""emu:
 	test "$$PWD" = "$$NOOP_HOME"
@@ -193,9 +196,28 @@ int main(int argc, char **argv) {
                 patch.object(regression, 'admit', side_effect=[dict(slots=[test.slot]),
                     RuntimeError('insufficient local disk') if busy else dict(slots=[test.slot])]), \
                 patch.dict(os.environ, SUB2API_API_KEY='fixture-api-key'):
-            delivered = debug.export(*args, verify_fixes=True)
+            def analyze(on_result):
+                on_result(diagnosis)
+                first = directory / 'failures' / Path(record['path']).stem
+                self.assertIn('状态 `pending`', (first / 'analysis.md').read_text())
+                self.assertIn('待验证修复 1 例', (directory / 'README.md').read_text())
+                self.assertFalse((first / 'repro/emu-fix').exists())
+                self.baseline = (first / 'repro/emu').stat().st_ino
+
+            with patch.object(debug, 'build_and_test', wraps=debug.build_and_test) as build:
+                if live:
+                    diagnosis['members'] = [record['id']]
+                delivered = debug.export(*args, verify_fixes=True, analyze=analyze if live else None)
+                if live:
+                    build.assert_called_once()
         self.addCleanup(shutil.rmtree, delivered['root'], ignore_errors=True)
         case = Path(delivered['cases']) / Path(record['path']).stem
+        if live:
+            self.assertEqual((case / 'repro/emu').stat().st_ino, self.baseline)
+            self.assertIn('状态 `pass`', (case / 'analysis.md').read_text())
+            self.assertEqual(regression.load(case / 'evidence.json')['case_facts']['repair'], diagnosis['repair'])
+            self.assertTrue((case / 'repro/emu-fix').is_file())
+            self.assertTrue(os.path.samefile(case.parent / '0000/repro/emu', case.parent / '0001/repro/emu'))
         self.assertIn('XiangShan-fix.sha256', diagnosis['repair']['files'], diagnosis['repair'])
         self.assertEqual(self.source.read_text().strip(), before)
         self.assertEqual((case / 'repro/XiangShan' / name).read_text().strip(), before)

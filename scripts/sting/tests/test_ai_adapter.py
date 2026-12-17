@@ -321,6 +321,98 @@ class AdapterTests(unittest.TestCase):
         self.assertGreater(day['estimated_tokens'], 3 * self.settings['max_completion_tokens'])
         self.assertEqual(self.ledger()['reservations'], {})
 
+    def test_response_limit_accepts_four_mib_and_retries_one_byte_over(self):
+        limit = 4 * 1024 ** 2
+        raw = json.dumps(self.response).encode().ljust(limit)
+        self.request.side_effect = self.original_request_completion
+        with patch.object(ai_adapter.urllib.request, 'build_opener') as builder:
+            stream = builder.return_value.open.return_value.__enter__.return_value
+            stream.read.side_effect = [raw + b' ', raw]
+            result = self.diagnose()
+        self.assertEqual([call.args for call in stream.read.call_args_list], [(limit + 1,)] * 2)
+        failed, received = result['request_trace']
+        self.assertEqual(failed['kind'], 'response_too_large')
+        self.assertEqual(failed['limit_bytes'], limit)
+        self.assertEqual(failed['received_bytes_at_least'], limit + 1)
+        self.assertEqual(failed['retry_delay_seconds'], 5)
+        self.assertEqual(received['outcome'], 'received')
+
+    def test_response_errors_are_specific_and_bounded(self):
+        self.request.side_effect = [
+            ai_adapter.http.client.IncompleteRead(b'body', 12),
+            UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'bad encoding'), self.response]
+        result = self.diagnose()
+        failed, encoding, _ = result['request_trace']
+        self.assertEqual((failed['kind'], failed['received_bytes']), ('incomplete_response', 4))
+        self.assertEqual((encoding['kind'], encoding['byte_offset']), ('invalid_response_encoding', 0))
+        self.assertEqual(encoding['retry_delay_seconds'], 10)
+        self.assertNotIn('body', str(failed))
+
+    def test_invalid_response_exhaustion_records_redacted_reason_and_retry_count(self):
+        self.request.side_effect = ValueError('unexpected framing https://secret-host/?foo=1 Bearer unit-test-secret')
+        with self.assertRaisesRegex(ai_adapter.EvidenceRequestError, 'unexpected framing') as raised:
+            self.diagnose()
+        saved = json.loads(Path(raised.exception.metadata['evidence_cache']).read_text())
+        self.assertEqual([r.get('retry_delay_seconds') for r in saved['request_trace']], [5, 10, None])
+        self.assertIn('unexpected framing', saved['request_trace'][-1]['reason'])
+        self.assertNotIn('unit-test-secret', json.dumps(saved))
+        self.assertNotIn('secret-host', json.dumps(saved))
+        self.assertEqual(self.ledger()['reservations'], {})
+
+    def tool_reply(self, query):
+        content = json.dumps(dict(action='search', query=query, reason='定位源码'))
+        return dict(self.response, choices=[dict(message=dict(content=content))])
+
+    def test_resume_after_retry_exhaustion_restores_context_and_accounting(self):
+        invalid = dict(choices=[dict(message=dict(content='unit-test-secret invalid'), finish_reason='length')])
+        self.request.side_effect = [invalid, self.tool_reply('foo'), self.tool_reply('bar')] + [ValueError(' framing')] * 3
+        with patch.object(ai_adapter, 'tool_action', return_value=dict(matches=[])):
+            with self.assertRaises(ai_adapter.EvidenceRequestError):
+                self.diagnose()
+            failed_body = self.request.call_args.args[1]
+            saved, = (self.root / 'state').glob('*.turns.json')
+            self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn('unit-test-secret', saved.read_text())
+            self.assertEqual(len(json.loads(saved.read_text())['turns']), 2)
+            self.request.side_effect = [self.response]
+            result = self.diagnose()
+        self.assertEqual(self.request.call_count, 7)
+        self.assertEqual(self.request.call_args.args[1], failed_body)
+        self.assertEqual(result['request_trace'][-1]['resumed_turns'], 2)
+        self.assertEqual(len(result['request_trace']), 7)
+        self.assertEqual(len(result['protocol_repairs']), 1)
+        self.assertEqual([e['id'] for e in result['tool_evidence']], ['E1', 'E2'])
+        day = next(iter(self.ledger()['days'].values()))
+        self.assertEqual(day['requests'], 7)
+        self.assertEqual(result['accounting']['charged_tokens'], day['estimated_tokens'])
+        self.assertFalse(saved.exists())
+
+    def test_interruption_and_changed_evidence_reuse_only_matching_prefix(self):
+        self.request.side_effect = [self.tool_reply('foo'), self.tool_reply('bar'), KeyboardInterrupt()]
+        with patch.object(ai_adapter, 'tool_action', return_value=dict(matches=[], version=1)):
+            with self.assertRaises(KeyboardInterrupt):
+                self.diagnose()
+        self.request.side_effect = [self.response]
+        with patch.object(ai_adapter, 'tool_action', return_value=dict(matches=[], version=2)):
+            result = self.diagnose()
+        self.assertEqual(result['request_trace'][-1]['resumed_turns'], 1)
+        self.assertEqual(len(result['tool_evidence']), 1)
+        self.assertEqual(result['tool_evidence'][0]['result']['version'], 2)
+        self.assertNotIn('bar', json.loads(self.request.call_args.args[1])['messages'][-1]['content'])
+
+    def test_corrupt_turn_checkpoint_restarts_cleanly(self):
+        self.request.side_effect = [self.tool_reply('foo'), KeyboardInterrupt(), self.response]
+        with patch.object(ai_adapter, 'tool_action', return_value=dict(matches=[])):
+            with self.assertRaises(KeyboardInterrupt):
+                self.diagnose()
+            saved, = (self.root / 'state').glob('*.turns.json')
+            saved.write_text(saved.read_text().replace('foo', 'tampered'))
+            result = self.diagnose()
+        self.assertEqual(result['request_trace'][0]['turn'], 0)
+        self.assertFalse(result['tool_evidence'])
+        self.assertNotIn('tampered', self.request.call_args.args[1].decode())
+        self.assertFalse(saved.exists())
+
     def test_request_failures_record_safe_details_and_recover(self):
         self.request.side_effect = [TimeoutError('Bearer unit-test-secret'), self.response]
         result = self.diagnose()
@@ -1436,6 +1528,13 @@ b0 inst
         self.assertIn('原始波形分析', text)
         self.assertIn('原始修改建议', text)
         self.assertEqual(ai_adapter.delivery_text(text), text)
+
+    def test_single_trailing_del_does_not_discard_an_action_or_allow_extra_json(self):
+        action = '{"action":"waveform","catalog":true}'
+        self.assertEqual(ai_adapter.model_response(action + '\x7f\n'), action)
+        for suffix in ['extra', '\x7fmore', action + '\x7f']:
+            with self.assertRaises(ValueError):
+                json.loads(ai_adapter.model_response(action + suffix))
 
     def test_multiline_markdown_diagnosis_and_fenced_action_are_accepted(self):
         text = DIAGNOSIS.replace('未知，现有证据不足。', 'one\ntwo\nthree\nfour\nfive\nsix\nseven')

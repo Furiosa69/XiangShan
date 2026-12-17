@@ -6,6 +6,7 @@ from decimal import Decimal
 import fcntl
 import fnmatch
 import hashlib
+import http.client
 import itertools
 import json
 import os
@@ -1611,6 +1612,9 @@ def response_text(text):
 
 def model_response(text):
     text = response_text(text)
+    # Some responses append a DEL after the JSON object. Keep strict parsing of all other content.
+    if text.startswith('{') and text.endswith('}\x7f'):
+        text = text[:-1]
     action_start = re.match(r'^[^{}#]{1,500}。\s*(?=\{\s*"action"\s*:)', text)
     if action_start:
         text = text[action_start.end():]
@@ -2222,6 +2226,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+MAX_RESPONSE_BYTES = 4 * 1024 ** 2
+
+
+class ResponseTooLarge(ValueError):
+    """Only the first byte beyond the limit is read, not the full response."""
+
+
 def request_completion(settings, payload, secret):
     request = urllib.request.Request(settings['base_url'].rstrip('/') + '/chat/completions',
                                      data=payload, method='POST',
@@ -2229,9 +2240,9 @@ def request_completion(settings, payload, secret):
                                               'Content-Type': 'application/json'})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     with opener.open(request, timeout=None) as response:
-        data = response.read(262145)
-    if len(data) > 262144:
-        raise ValueError('AI response exceeded 256 KiB')
+        data = response.read(MAX_RESPONSE_BYTES + 1)
+    if len(data) > MAX_RESPONSE_BYTES:
+        raise ResponseTooLarge('AI response exceeded 4 MiB')
     return json.loads(data)
 
 
@@ -2258,10 +2269,18 @@ def request_error(error):
                        retryable=True)
     elif isinstance(error, OSError):
         details.update(kind='connection_error', retryable=True)
+    elif isinstance(error, http.client.IncompleteRead):
+        details.update(kind='incomplete_response', retryable=True, received_bytes=len(error.partial))
+    elif isinstance(error, ResponseTooLarge):
+        details.update(kind='response_too_large', retryable=True, reason='AI response exceeded 4 MiB',
+                       limit_bytes=MAX_RESPONSE_BYTES,
+                       received_bytes_at_least=MAX_RESPONSE_BYTES + 1)
     elif isinstance(error, json.JSONDecodeError):
-        details.update(kind='invalid_json_response', retryable=True)
-    elif isinstance(error, ValueError):
-        details['kind'] = 'invalid_response'
+        details.update(kind='invalid_json_response', retryable=True, line=error.lineno, column=error.colno)
+    elif isinstance(error, UnicodeDecodeError):
+        details.update(kind='invalid_response_encoding', retryable=True, byte_offset=error.start)
+    elif isinstance(error, (ValueError, RecursionError)):
+        details.update(kind='invalid_response', retryable=True)
     return details
 
 
@@ -2511,6 +2530,26 @@ def prefetch_sources(context, anchors, fetch):
         read(load_unit, 1895, '核对缓存与前递选择、S2/S3 更新、数据移位及扩展', end_line=1996)
 
 
+def load_turns(path, key):
+    """Only replay private, intact transcripts for this exact diagnosis identity."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        info = path.stat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        saved = json.loads(path.read_text())
+        checksum = saved.pop('sha256')
+        if (saved['key'] != key or saved['schema'] != 1 or not isinstance(saved['turns'], list) or
+                not isinstance(saved['request_trace'], list) or not isinstance(saved['protocol_repairs'], list) or
+                not isinstance(saved['accounting'], dict) or
+                hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest() != checksum):
+            return None
+        return saved
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return None
+
+
 def diagnose(payload, settings, state_dir, references=()):
     validate_settings(settings)
     settings = runtime_settings(settings)
@@ -2622,6 +2661,10 @@ def diagnose(payload, settings, state_dir, references=()):
                   'before 覆盖连续的已读原行，after 可增删行及逻辑条件，字符串内用 \\n 分行，保留相对缩进。'
                   '多处修改使用 {"edits":[...]}，按原始行号定位，范围不能重叠。无可靠候选时只说明缺项。'
                   '第五部分集中列出用例身份、构建信息、调查状态、可信度、缺失证据和契约声明。'
+                  '在第五部分单独写一行 CI_HINT=分类/原因。分类只选 rtl、sting、nemu、environment、unknown，'
+                  '原因只选 translation、trap、arithmetic、memory、reference、test、sync、resource、unknown。'
+                  '若怀疑清除当前代码页 PTE 某一位后缺少翻译同步，原因可用 pte_ 加位名（V、R、W、X、U、A、D）。'
+                  '该行仅为初步分类，不表示已确认。证据不足写 CI_HINT=unknown/unknown。'
                   '允许根因未定或优先怀疑某类，不强制四选一；没有具体配置或语义证据不得判为NEMU不兼容。'
                   'category_hint仅是粗分类；difftest差异不自动证明RTL错误，超时也不自动证明环境错误。'
                   'decoded_instructions是有限解码器从带指令标签的日志提取的候选，不是首次故障的保证；'
@@ -2643,6 +2686,9 @@ def diagnose(payload, settings, state_dir, references=()):
                   '首轮预取不限制后续检索；你可以按调查需要自由浏览授权仓库的全部源码，'
                   '无需先从日志锁定模块，可以跨模块查看定义、调用、连接、提交及参考模型实现；不要把旁支PMP日志直接当成根因。'
                   '修改建议应针对最有证据的候选给出条件性具体修改与最小验证步骤；证据不足时指出需要补充什么。'
+                  'execution.no_diff 是同一输入关闭差分后的独立自检。通过时核查规范允许的差异及参考模型，'
+                  '失败时同时调查自检和 DUT 行为。超时、资源限制或未执行都不能视为自检失败。'
+                  '自检结果不能单独判定 RTL 对错，必须保留原始差分结论和证据。'
                   'execution 包含独立尝试的状态、耗时及CPU统计；evidence由日志首尾拼接，短日志可能重复，不代表重复启动。'
                   '只能引用输入中存在的PC、指令和数值；证据不足须明确写无法确定根因。'
                   '候选模块明确推测性质；仅控制器可在独立副本中验证明确候选，始终待人工审核。'
@@ -2862,15 +2908,35 @@ def diagnose(payload, settings, state_dir, references=()):
         messages.append(dict(role='user', content=redact(json.dumps(context, ensure_ascii=False), secret)))
         prefetch_count = len(tool_evidence)
 
+        # Replay only validated replies. Rebuild tool outputs, evidence IDs, review state and
+        # budgets locally. A changed tool result invalidates every subsequent cached reply.
+        checkpoint = cache.with_suffix('.turns.json')
+        previous = load_turns(checkpoint, key)
+        turns = []
+        resumed_turns = 0
+
+        def save_turns():
+            if not turns:
+                return
+            saved = dict(schema=1, key=key, turns=turns, request_trace=request_trace,
+                         accounting=accounting_total, protocol_repairs=protocol_repairs)
+            saved['sha256'] = hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest()
+            atomic_json(checkpoint, saved)
+
         def record_request(item):
+            if resumed_turns:
+                item['resumed_turns'] = resumed_turns
             request_trace.append(item)
             atomic_json(cache.with_suffix('.requests.json'), dict(fingerprint=group['fingerprint'],
                         request_trace=request_trace))
 
         def fail_request(details):
+            save_turns()
             status = details['kind']
             if 'http_status' in details:
                 status += ' HTTP ' + str(details['http_status'])
+            if 'reason' in details:
+                status += ' (' + details['reason'] + ')'
             message = ('AI request failed after configured attempts: ' + status +
                        f'; attempted_requests={len(request_trace)}; see request_trace for timings')
             failure_path = cache.with_suffix('.failure.json')
@@ -2886,6 +2952,45 @@ def diagnose(payload, settings, state_dir, references=()):
                 evidence_cache_sha256=hashlib.sha256(failure_path.read_bytes()).hexdigest(),
                 evidence_assessment=assessment)) from None
 
+        def send_request(body, turn, attempt, completion_limit):
+            started = time.monotonic()
+            request_settings = dict(settings, request_timeout_seconds=None, timeout_seconds=None)
+            request_id = budget.reserve(len(body) + completion_limit + 512)
+            try:
+                response = request_completion(request_settings, body, secret)
+            except Exception as error:
+                details = request_error(error)
+                if details['kind'] == 'invalid_response':
+                    reason = re.sub(r'https?://\S+', '[URL]', str(error))
+                    details['reason'] = redact(reason, secret).replace('\n', ' ')[:240]
+                if attempt < settings['retries'] and details['retryable']:
+                    details['retry_delay_seconds'] = max(min(5 * 2 ** attempt, 30),
+                                                         details.get('retry_after_seconds', 0))
+                record_request(dict(turn=turn, attempt=attempt + 1,
+                    elapsed_seconds=round(time.monotonic() - started, 3),
+                    timeout_seconds=request_settings['request_timeout_seconds'],
+                    request_bytes=len(body), outcome='failed', **details))
+                accounting = budget.settle(request_id, None)
+                accounting_total['usage_known'] = False
+                accounting_total['charged_tokens'] += accounting['charged_tokens']
+                accounting_total['estimated_usd'] = str(Decimal(accounting_total['estimated_usd']) +
+                                                         Decimal(accounting['estimated_usd']))
+                if attempt >= settings['retries'] or not details['retryable']:
+                    fail_request(details)
+                time.sleep(details['retry_delay_seconds'])
+                return None
+            record_request(dict(turn=turn, attempt=attempt + 1,
+                elapsed_seconds=round(time.monotonic() - started, 3),
+                timeout_seconds=request_settings['request_timeout_seconds'],
+                request_bytes=len(body), outcome='received'))
+            usage = safe_usage(response.get('usage')) if isinstance(response, dict) else None
+            accounting = budget.settle(request_id, usage)
+            accounting_total['usage_known'] &= accounting['usage_known']
+            accounting_total['charged_tokens'] += accounting['charged_tokens']
+            accounting_total['estimated_usd'] = str(Decimal(accounting_total['estimated_usd']) +
+                                                     Decimal(accounting['estimated_usd']))
+            return response, usage
+
         final_only = False
         completion_limit = settings.get('max_completion_tokens', 4096) if limited else 0
         for turn in itertools.count():
@@ -2895,47 +3000,44 @@ def diagnose(payload, settings, state_dir, references=()):
                 messages.append(dict(role='user', content='本轮交互上限已到。现在必须给出五部分最终诊断；'
                                      '未证实之处明确说明，不能再请求检索。'))
             body = completion_body(settings, messages, completion_limit)
-            reserved_tokens = len(body) + completion_limit + 512
             action = None
+            prompt_hash = hashlib.sha256(body).hexdigest()
+            prior = None
+            if previous and turn < len(previous['turns']):
+                candidate = previous['turns'][turn]
+                if candidate['prompt'] == prompt_hash:
+                    prior = candidate
+                    if not turn:
+                        request_trace = previous['request_trace']
+                        accounting_total = previous['accounting']
+                        protocol_repairs = previous['protocol_repairs']
+                    resumed_turns += 1
+                else:
+                    previous = None
+                    if not turn:
+                        checkpoint.unlink(missing_ok=True)
+            if not prior:
+                # Persist the last completed turn before starting a potentially long API call.
+                save_turns()
+            correction_start = len(messages)
             for attempt in range(settings['retries'] + 1):
                 text = None
-                started = time.monotonic()
-                request_settings = dict(settings, request_timeout_seconds=None, timeout_seconds=None)
-                request_id = budget.reserve(reserved_tokens)
+                if not prior:
+                    received = send_request(body, turn, attempt, completion_limit)
+                    if received is None:
+                        continue
+                    response, usage = received
                 try:
-                    response = request_completion(request_settings, body, secret)
-                except Exception as error:
-                    details = request_error(error)
-                    record_request(dict(turn=turn, attempt=attempt + 1,
-                        elapsed_seconds=round(time.monotonic() - started, 3),
-                        timeout_seconds=request_settings['request_timeout_seconds'],
-                        request_bytes=len(body), outcome='failed', **details))
-                    accounting = budget.settle(request_id, None)
-                    accounting_total['usage_known'] = False
-                    accounting_total['charged_tokens'] += accounting['charged_tokens']
-                    accounting_total['estimated_usd'] = str(Decimal(accounting_total['estimated_usd']) +
-                                                             Decimal(accounting['estimated_usd']))
-                    if attempt >= settings['retries'] or not details['retryable']:
-                        fail_request(details)
-                    delay = max(min(5 * 2 ** attempt, 30), details.get('retry_after_seconds', 0))
-                    request_trace[-1]['retry_delay_seconds'] = delay
-                    time.sleep(request_trace[-1]['retry_delay_seconds'])
-                    continue
-                record_request(dict(turn=turn, attempt=attempt + 1,
-                    elapsed_seconds=round(time.monotonic() - started, 3),
-                    timeout_seconds=request_settings['request_timeout_seconds'],
-                    request_bytes=len(body), outcome='received'))
-                usage = safe_usage(response.get('usage')) if isinstance(response, dict) else None
-                accounting = budget.settle(request_id, usage)
-                accounting_total['usage_known'] &= accounting['usage_known']
-                accounting_total['charged_tokens'] += accounting['charged_tokens']
-                accounting_total['estimated_usd'] = str(Decimal(accounting_total['estimated_usd']) +
-                                                         Decimal(accounting['estimated_usd']))
-                try:
-                    text = redact(response['choices'][0]['message']['content'], secret)
-                    if not isinstance(text, str) or len(text.encode()) > 65536:
-                        raise ValueError('response too large')
-                    text = model_response(text)
+                    if prior:
+                        text = prior['text']
+                    else:
+                        content = response['choices'][0]['message']['content']
+                        if not isinstance(content, str):
+                            raise ValueError('missing text in choices[0].message.content')
+                        text = redact(content, secret)
+                        if len(text.encode()) > 65536:
+                            raise ValueError('AI message content exceeded 64 KiB')
+                        text = model_response(text)
                     if text.lstrip().startswith('{'):
                         action = json.loads(text)
                         allowed = ['list', 'search', 'read', 'log'] + (['waveform'] if waveform_enabled else [])
@@ -2970,11 +3072,18 @@ def diagnose(payload, settings, state_dir, references=()):
                             needs_causal_followup = (review_required and waveform_required and
                                 not (causal_review or {}).get('complete') and
                                 (wave_used < wave_rounds or source_used < source_rounds or extra_used < extra_rounds))
+                    if prior:
+                        messages.extend(prior['corrections'])
+                        completion_limit = prior['completion_limit']
                     break
                 except (KeyError, IndexError, TypeError, ValueError, AttributeError) as failure:
+                    if prior:
+                        checkpoint.unlink(missing_ok=True)
+                        raise ValueError('saved AI action failed revalidation') from failure
                     protocol_repairs.append(dict(turn=turn, attempt=attempt,
                         error=redact(str(failure), secret)[:240], tool_access_remaining=turn < final_turn))
                     if attempt >= settings['retries']:
+                        save_turns()
                         failure_path = Path(state_dir) / (key + '.failure.json')
                         raw = text.encode()[:16384].decode(errors='ignore') if isinstance(text, str) else ''
                         assessment = assess_evidence(tool_evidence, causal_review, review_required,
@@ -3019,8 +3128,9 @@ def diagnose(payload, settings, state_dir, references=()):
                     if length_limited and limited:
                         completion_limit = min(8192, completion_limit * 2)
                     body = completion_body(settings, messages, completion_limit)
-                    reserved_tokens = len(body) + completion_limit + 512
                     time.sleep(min(2 ** attempt, 4))
+            turns.append(prior or dict(prompt=prompt_hash, text=text, completion_limit=completion_limit,
+                                       corrections=messages[correction_start:]))
             if compare_required and action and action['action'] == 'compare':
                 comparison = compare_hypotheses(action, tool_evidence)
                 instruction = ('对照证据已记录，仍需核对语义、因果和未决反证，按需更新assess。'
@@ -3131,6 +3241,7 @@ def diagnose(payload, settings, state_dir, references=()):
             if not mandatory['complete']:
                 saved['error'] = '必须取证未完成：' + '；'.join(mandatory['missing'])
             atomic_json(destination, saved)
+            checkpoint.unlink(missing_ok=True)
             if mandatory['complete']:
                 (Path(state_dir) / (key + '.failure.json')).unlink(missing_ok=True)
             return dict(saved, cached=False)

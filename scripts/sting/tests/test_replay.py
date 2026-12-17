@@ -53,6 +53,24 @@ class ReplayTests(unittest.TestCase):
                 debug.collect_saved(self.root, self.config)
             execute.assert_not_called()
 
+    def test_reuse_interrupted_replay_before_first_diagnosis_report(self):
+        trace, evidence = self.saved_fixture()
+        (self.root / 'diagnosis.json').unlink()
+        case = self.root / 'replay-checkpoints' / self.record['id']
+        case.mkdir(parents=True)
+        wave = trace.rename(case / trace.name)
+        evidence['waveform']['path'] = str(wave)
+        regression.write_json(self.root / 'replay-checkpoint.json', dict(cases={self.record['id']: evidence}))
+        with patch.object(debug, 'load_profile', return_value=self.profile), \
+                patch.object(debug, 'failure_records', return_value=[(self.record, self.root / 'record.json')]), \
+                patch.object(debug, 'collect_local') as execute:
+            result = debug.collect_saved(self.root, self.config)
+            self.assertEqual(result[self.record['id']]['waveform'], evidence['waveform'])
+            wave.write_text('changed')
+            with self.assertRaisesRegex(ValueError, 'identity changed'):
+                debug.collect_saved(self.root, self.config)
+            execute.assert_not_called()
+
     def test_saved_no_diff_replay_does_not_require_nemu(self):
         _, evidence = self.saved_fixture()
         self.config['execution']['diff'] = False
@@ -510,7 +528,8 @@ class ReplayTests(unittest.TestCase):
                        '    open(' + repr(str(pidfile)) + ', "w").write(str(os.getpid()))\n'
                        'os.close(1)\nos.close(2)\ntime.sleep(60)\n')
         self.profile['emu_sha256'] = ai_adapter.digest(self.emu)
-        self.limits.update(timeout_seconds=0.2, max_attempts=1)
+        # The deadline includes Python startup. Let the fixture fork before testing cleanup.
+        self.limits.update(timeout_seconds=1, max_attempts=1)
         result = self.capture()
         self.assertEqual(result['attempts'][0]['status'], 'timeout')
         child = int(pidfile.read_text())

@@ -40,10 +40,12 @@ python3 scripts/sting/debug.py run --backend gsim --selection smallest --num 2
 用 `--slots` 指定每台主机同时运行的用例数，用 `--replay-slots` 指定诊断主机同时重放的用例数。两项均可省略或设为 `0`，表示自动调度。资源不足时，实际并发数会降低。
 
 ```shell
-python3 scripts/sting/debug.py run --backend gsim --selection random --num 100 --slots 32 --replay-slots 12
+python3 scripts/sting/debug.py run --backend gsim --selection random --num 100 --slots 32 --replay-slots 12 --ai-slots 2
 ```
 
-随机抽样时可用 `--selection-seed 1` 指定种子。GitHub Actions 的并发参数为 `slots` 和 `replay_slots`。
+随机抽样时可用 `--selection-seed 1` 指定种子。GitHub Actions 的仿真和重放并发参数为 `slots` 和 `replay_slots`。
+
+在 GitHub Actions 中用 `ai_slots` 设置每轮同时分析的用例或分组数。本地 `debug.py run`、`regression.py start` 和 `regression.py diagnose` 使用 `--ai-slots N`。默认值为 `2`，填写正整数，设为 `1` 时串行。请根据 API 并发配额调整。用 `progress --ci` 查看已完成数、失败数、进行中的用例及耗时。
 
 使用指定的 EMU 和 ELF 运行单个用例时，将 `DUT` 指向与 EMU 对应的源码目录。仅运行用例自检时，将 `--diff` 及其参数替换为 `--no-diff`。
 
@@ -145,8 +147,14 @@ python3 scripts/sting/debug.py ci prefill --repository OWNER/XiangShan \
 
 ### 查看结果
 
+CI 在测试结束后、波形重放前，对日志中有明确 DiffTest 差异的用例自动执行一次 `--no-diff` 自检。用 `replay_slots` 控制诊断主机上的复测并发。复测沿用原始 EMU、ELF、seed 和执行限制，不改变原始计数、停止阈值和波形重放模式。
+在结果目录的 `README.md` 查看两次结果，在 `failures/<用例名>/analysis.md` 查看复测日志位置。自检通过不能排除 RTL 问题。
+
 CI 回归和定向测试将每轮结果写入 Runner 本地配置中的 `ci.results`。
-CI 将各主机的标准输出和错误输出合并到运行目录的 `ci.log`，全量分批回归每批一份。GitHub 任务摘要仅显示执行状态和计数，详细报告、源码、日志和波形保留在共享目录。
+CI 将各主机的标准输出和错误输出合并到运行目录的 `ci.log`，全量分批回归每批一份。详细报告、源码、日志和波形保留在共享目录。
+在 GitHub Actions 的 **Summary** 查看整体统计和失败用例详情。按 `Case ID` 在共享目录查看对应报告。非数字文件名用匿名编号代替。错误类型是初步分类，根因确认单独计数。修复复测仅统计修复版 EMU 运行原例通过的数量，不计入原测 PASS。
+全部通过显示 `All Passed`，有未通过用例显示 `Issues Found`，达到停止阈值显示 `Threshold Reached`。后两种情况产生警告，正常完成的任务显示成功。请按 `FAIL` 和 `Pending` 核对未通过和未执行的数量。全量分批回归遇到未通过用例仍暂停派发下一批。
+编译、运行环境、诊断或结果核对出错时，任务显示失败。手动取消保留取消状态。
 本地 `debug.py run` 使用 `paths.results`，最近一次的目录记录在 `build/sting-debug/latest-run.json`。
 本地 `targeted` 默认写入 `/tmp/sting-targeted-results/`，可通过 `--results` 指定目录。
 
@@ -161,7 +169,9 @@ tail -f "$RUN_DIR/ci.log"
 
 共享队列由各主机在同一共享盘上创建用例专属目录进行领取。已领取的用例不会自动重派。用 `python3 scripts/sting/regression.py queue-status --run-dir "$RUN_DIR"` 逐例核对已通过、未通过、待领取和已领取未完成的数量。
 
-打开结果目录中的 `README.md` 查看用例索引。以下为成功采集波形并保存复现文件后的失败用例目录。
+AI 分析开始后，打开结果目录中的 `README.md` 查看已发布的报告数和用例链接。每完成一例就更新索引，分析失败的用例也会保留可用证据。修复验证显示 `pending` 时，可先查看分析和波形，验证结束后刷新同一份报告。中断后已发布的文件仍可查看。
+
+以下为成功采集波形并保存复现文件后的失败用例目录。
 
 ```text
 failures/<用例名>/
@@ -177,7 +187,17 @@ failures/<用例名>/
 python3 scripts/sting/debug.py run --diagnose-only
 ```
 
+在原诊断节点续跑同一轮分析时，将 `RUN_DIR` 设为该轮结果目录。以下命令校验并复用已保存的波形。首次诊断中断时也可使用，需已保存所有待分析用例的重放记录。续跑 CI 任务时在命令前加 `STING_CI=1`，使用该轮保存的适配器和诊断节点的密钥文件。
+
+```shell
+python3 scripts/sting/debug.py run --diagnose-only --run-dir "$RUN_DIR" --reuse-replay
+```
+
 ### ai_adapter.py 使用方法
+
+接口响应上限为 4 MiB。响应超限、解码失败或传输中断时，按 `ai.retries` 重试，默认重试两次，分别等待 5 秒和 10 秒。可在用例的 `evidence.json` 中查看 `request_trace` 的失败原因和重试记录。
+
+分析过程中，`<结果根目录>/ai-state/*.turns.json` 保存已完成的交互。续跑会重新读取证据，从首个请求内容发生变化或尚未完成的轮次继续。查看 `request_trace` 中的 `resumed_turns` 可确认复用轮数。报告生成后自动清理对应的交互检查点。
 
 重放生成波形后，使用 GTKWave 确认信号全名，再从 FST 或 VCD 文件中提取指定时间范围内的信号变化。
 `--start` 和 `--end` 使用波形文件的原始时间刻度，可重复指定 `--signal`。
@@ -197,7 +217,7 @@ python3 scripts/sting/ai_adapter.py waveform --wave "$WAVE" --signal TOP.clock -
 Run the linked examples from the XiangShan repository root.
 
 1. [Configure and build](#配置与编译). Set `dut.commit`, `paths`, and `ai.command` in [config.json](config.json). For automatic diagnosis, set `SUB2API_API_KEY`. Use `STING_DEBUG_SKILL` to override the default skill path. For Verilator, build with `GSIM=0 EMU_THREADS=8` and run with `--backend verilator`.
-2. [Run cases](#debugpy-使用方法). Use `run` to select cases by size or random seed. Set `--slots` and `--replay-slots` independently for simulations and waveform replays. Omit either option or set it to `0` for automatic scheduling. Use `targeted` with a matching source checkout and EMU to run one ELF. Select `--diff REF` for differential testing or `--no-diff` for self-checks.
+2. [Run cases](#debugpy-使用方法). Use `run` to select cases by size or random seed. Set `--slots` and `--replay-slots` independently for simulations and waveform replays. Omit either option or set it to `0` for automatic scheduling. Set `--ai-slots` (CI input `ai_slots`) to a positive number of concurrent diagnoses, default `2` or `1` for serial execution. Use `targeted` with a matching source checkout and EMU to run one ELF. Select `--diff REF` for differential testing or `--no-diff` for self-checks.
 3. [Run CI](#github-actions) with a per-runner `~/.config/sting/config.json` and a private key file on the diagnosis host. Set `servers` to comma-separated host labels. The build host defaults to the first server and the diagnosis host defaults to the build host. Check `[cache]` in `ci.log` for independent EMU and NEMU hits. Retain referenced builds under `ci.results/.sting-cache/` for replay.
 4. [Share a queue](#regressionpy-使用方法). Run `start` on each host with the same configuration, corpus, shared results directory, and queue name. Set `--total` for the queue and `--num` per host. Check progress with `queue-status`.
 5. [Inspect results](#查看结果). Find CI runs under `ci.results` and local `run` results under `paths.results`. Use `regression.py progress --ci` for global counts and follow `ci.log` for the combined output of each run or batch. Open the run's `README.md` for individual reports. Use `run --diagnose-only` to repeat diagnosis on the latest local run.
