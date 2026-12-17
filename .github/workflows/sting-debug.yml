@@ -148,11 +148,93 @@ jobs:
     runs-on: ${{ fromJSON(needs.configure.outputs.diagnosis_labels) }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/sting
+      # This step must run before the repository or its Python helpers exist.
+      - &sting-framework
+        name: Prepare pinned STING framework
+        id: framework
+        env:
+          STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          python3 -I - <<'PY'
+          import base64, json, os, re, socket, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          env = os.environ
+          token = env.pop('CHECKOUT_TOKEN', '')
+          config = Path(env.get('STING_CI_CONFIG', '~/.config/sting/config.json')).expanduser()
+          results = Path(json.loads(config.read_text())['ci']['results'])
+          run, sha, job = env['STING_RUN_DIR'], env['GITHUB_SHA'], env['GITHUB_JOB']
+          if not results.is_absolute() or not re.fullmatch(r'result\d{8}-\d{6}-ci-\d+-\d+', run):
+              sys.exit('Invalid STING results directory or run identifier')
+          directory = results.resolve() / run
+          if directory.is_symlink() or not re.fullmatch('[0-9a-f]{40}', sha):
+              sys.exit('Invalid STING run path or workflow commit')
+          directory.mkdir(parents=True, exist_ok=True)
+
+          def log(message):
+              # Workers can overlap with other workers writing ci.log on NFS.
+              name = f'checkout-{socket.gethostname()}.log' if job == 'test' else 'ci.log'
+              flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
+              with os.fdopen(os.open(directory / name, flags, 0o600), 'a') as output:
+                  print(f'[{time.strftime("%Y-%m-%d %H:%M:%S")}][checkout][{socket.gethostname()}] {job} {message}', file=output)
+
+          def prepare():
+              root = Path(tempfile.mkdtemp(prefix='sting-', dir=env['RUNNER_TEMP']))
+              git = ['git', '-C', str(root)]
+              subprocess.run([*git, 'init', '-q'], check=True, capture_output=True)
+              fetch = [*git, 'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--depth=1']
+              local = dict(env, GIT_ALLOW_PROTOCOL='file', GIT_NO_REPLACE_OBJECTS='1')
+              seed = Path(env.get('STING_SOURCE_SEED', '~/xs-env')).expanduser().resolve()
+              for source in (seed / 'XiangShan-CI', seed / 'XiangShan'):
+                  if (source / '.git').exists() and not subprocess.run(
+                          [*fetch, str(source), sha], env=local, capture_output=True).returncode:
+                      log(f'local {source.name}@{sha[:10]}')
+                      break
+              else:
+                  url = f"https://github.com/{env['GITHUB_REPOSITORY']}.git"
+                  remote = dict(env, GIT_TERMINAL_PROMPT='0', LC_ALL='C')
+                  if token:
+                      auth = base64.b64encode(f'x-access-token:{token}'.encode()).decode()
+                      remote.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0=f'http.{url}.extraheader',
+                                    GIT_CONFIG_VALUE_0=f'AUTHORIZATION: basic {auth}')
+                  for attempt, delay in enumerate((2, 4, 8, 0), 1):
+                      log(f'GitHub @{sha[:10]} {attempt}/4')
+                      result = subprocess.run(['timeout', '110', *fetch, url, sha], env=remote,
+                                              capture_output=True, text=True, errors='replace')
+                      if not result.returncode:
+                          break
+                      # Only report known diagnostics. Never forward raw Git output or credentials.
+                      match = re.search(r'Failed to connect|Could not resolve host|timed out|Connection reset|'
+                                        r'early EOF|unexpected disconnect|curl \d+|returned error: \d+|'
+                                        r'Authentication failed|not our ref|repository not found', result.stderr, re.I)
+                      reason = match[0] if match else f'git exit {result.returncode}'
+                      if result.returncode == 124:
+                          reason = 'timeout 110s'
+                      if not delay or re.search(r'Authentication failed|not our ref|repository not found|'
+                                                r'returned error: (401|403|404)', result.stderr, re.I):
+                          raise RuntimeError(reason)
+                      log(f'{reason}, retry in {delay}s')
+                      time.sleep(delay)
+              subprocess.run([*git, 'checkout', '-q', '--detach', sha], check=True, capture_output=True, env=local)
+              if subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip() != sha:
+                  raise RuntimeError('unexpected workflow commit')
+              if not (root / 'scripts/sting/debug.py').is_file():
+                  raise RuntimeError('missing STING scripts')
+              with open(env['GITHUB_OUTPUT'], 'a') as output:
+                  print(f'path={root}', file=output)
+
+          log(f'start @{sha[:10]}')
+          try:
+              prepare()
+          except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+              reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+              log(f'failed {reason}')
+              sys.exit(f'STING framework checkout failed ({reason}). See ci.log or the worker checkout log.')
+          log(f'ready @{sha[:10]}')
+          PY
       - name: Check diagnosis account, shared corpus and AI prerequisites
+        working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
         run: python3 -u scripts/sting/debug.py ci readiness 2>&1 | python3 scripts/sting/debug.py ci log readiness
@@ -162,11 +244,9 @@ jobs:
     runs-on: ${{ fromJSON(needs.configure.outputs.build_labels) }}
     timeout-minutes: 7200
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/sting
+      - *sting-framework
       - name: Verify cached builds or build pinned NEMU and EMU
+        working-directory: ${{ steps.framework.outputs.path }}
         env:
           DUT_SHA: ${{ needs.configure.outputs.dut_sha }}
           NEMU_SHA: ${{ needs.configure.outputs.nemu_sha }}
@@ -198,11 +278,9 @@ jobs:
     runs-on: ${{ matrix.labels }}
     timeout-minutes: 4200
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/sting
+      - *sting-framework
       - name: Run shared queue on assigned host
+        working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
           STING_SERVER: ${{ matrix.server }}
@@ -214,29 +292,25 @@ jobs:
     runs-on: ${{ fromJSON(needs.configure.outputs.diagnosis_labels) }}
     timeout-minutes: 7200
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/sting
+      - *sting-framework
       - name: Replay failures and produce AI diagnosis
+        working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
         run: python3 -u scripts/sting/debug.py ci diagnose --root "$STING_RUN_DIR" 2>&1 | python3 scripts/sting/debug.py ci log diagnose
 
   report:
-    needs: [configure, build, test, diagnose]
+    needs: [configure, readiness, build, test, diagnose]
     if: ${{ always() && needs.configure.result == 'success' }}
     runs-on: ${{ fromJSON(needs.configure.outputs.diagnosis_labels) }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/sting
+      - *sting-framework
       - name: Publish counts and execution status
+        working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
-          STING_BUILD_RESULT: ${{ needs.build.result }}
+          STING_BUILD_RESULT: ${{ needs.readiness.result == 'success' && needs.build.result || needs.readiness.result }}
           STING_WORKER_RESULT: ${{ needs.test.result }}
           STING_DIAGNOSIS_RESULT: ${{ needs.diagnose.result }}
         run: python3 -u scripts/sting/debug.py ci publish --root "$STING_RUN_DIR" 2>&1 | python3 scripts/sting/debug.py ci log publish

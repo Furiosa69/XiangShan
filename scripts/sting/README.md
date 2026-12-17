@@ -111,7 +111,11 @@ STING_CI=1 STING_SERVERS="$(hostname -s)" python3 scripts/sting/debug.py ci read
 
 ### 复用源码和编译产物
 
-手动构建和夜间任务默认使用 `ci.results/.sting-cache/`。编译节点优先从 `~/xs-env/{XiangShan-CI,XiangShan,NEMU}` 中读取匹配的 Git 提交及子模块，缺失时从 GitHub 获取。使用其他目录时，在启动 Runner 前设置 `STING_SOURCE_SEED` 指向这些仓库的父目录。工作区未提交的改动不会进入缓存。
+**STING Build Test and Debug** 和夜间任务在自托管 Runner 上优先从 `~/xs-env/XiangShan-CI`、`~/xs-env/XiangShan` 读取工作流提交，在 Runner 临时目录独立检出。可设置 `STING_SOURCE_SEED` 指定其他父目录。选择 **Use workflow from** 确定脚本版本，用 `test_branch` 指定待测源码。运行参数仍在 **Run workflow** 中填写。
+
+本地缺少该提交时从 GitHub 获取，最多尝试 4 次。首个自托管步骤在检出前写入本轮 `ci.log`，查看 `[checkout]` 确认来源和重试记录。测试节点并发检出的日志位于同一目录的 `checkout-<主机名>.log`。
+
+手动构建和夜间任务默认使用 `ci.results/.sting-cache/`。编译节点优先从 `~/xs-env/{XiangShan-CI,XiangShan,NEMU}` 中读取匹配的 Git 提交及子模块，缺失时从 GitHub 获取。工作区未提交的改动不会进入缓存。
 
 在本轮 `ci.log` 中搜索 `[cache]`。EMU 和 NEMU 分别显示 `HIT` 或 `MISS`。修改用例数量、选择方式和并发数可复用两者。修改 DUT 源码、子模块、后端、配置、有效线程数或波形开关会重编 EMU。更新 NEMU 版本或配置只重编 NEMU。工具链变更或校验失败时重编对应产物。
 

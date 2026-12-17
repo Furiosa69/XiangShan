@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -560,6 +561,14 @@ class CIPipelineTests(unittest.TestCase):
     def test_new_workflow_uses_independent_always_diagnosis_and_report(self):
         workflow = (debug.ROOT / '.github/workflows/sting-debug.yml').read_text()
         self.assertIn('workflow_call:', workflow)
+        hosted, runners = workflow.split('  readiness:\n', 1)
+        self.assertIn('actions/checkout@', hosted)
+        self.assertNotIn('actions/checkout@', runners)
+        self.assertEqual(runners.count('- *sting-framework'), 4)
+        self.assertEqual(runners.count('working-directory: ${{ steps.framework.outputs.path }}'), 5)
+        for field in ('num', 'selection', 'threads', 'slots', 'replay_slots', 'trace', 'backend'):
+            self.assertIn('inputs.' + field, runners)
+        self.assertIn('inputs.test_branch', hosted)
         self.assertIn('options: [verilator, gsim]', workflow)
         self.assertIn('--backend "$BACKEND"', workflow)
         scheduler = (debug.ROOT / '.github/workflows/sting-regression.yml').read_text()
@@ -611,6 +620,88 @@ class CIPipelineTests(unittest.TestCase):
         debug.git(directory, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
                   '-c', 'commit.gpgsign=false', 'commit', '-qm', 'test')
         return debug.git(directory, 'rev-parse', 'HEAD')
+
+    def framework_env(self, job='readiness'):
+        config = self.root / 'runner.json'
+        regression.write_json(config, dict(ci=dict(results=str(self.root))))
+        self.run_dir = self.root / 'result20261217-024252-ci-42-1'
+        self.seed = self.root / 'seed/XiangShan-CI'
+        (self.seed / 'scripts/sting').mkdir(parents=True)
+        pin = self.commit(self.seed, 'scripts/sting/debug.py', 'pinned')
+        self.commit(self.seed, 'scripts/sting/debug.py', 'newer')
+        (self.seed / 'scripts/sting/debug.py').write_text('dirty')
+        return dict(os.environ, GITHUB_JOB=job, GITHUB_SHA=pin, GITHUB_REPOSITORY='example/ci',
+                    STING_SOURCE_SEED=str(self.seed.parent), RUNNER_TEMP=str(self.root),
+                    STING_CI_CONFIG=str(config), STING_RUN_DIR=self.run_dir.name,
+                    GITHUB_OUTPUT=str(self.root / 'outputs'), GIT_ALLOW_PROTOCOL='file',
+                    CHECKOUT_TOKEN='test-token-never-log', HOME=str(self.root))
+
+    def run_framework(self, env):
+        workflow = (debug.ROOT / '.github/workflows/sting-debug.yml').read_text()
+        block = workflow.split('      - &sting-framework\n', 1)[1].split('      - name:', 1)[0]
+        command = textwrap.dedent(block.split('        run: |\n', 1)[1])
+        # Exercise all attempts without spending the backoff interval in unit tests.
+        command = command.replace('time.sleep(delay)', 'pass')
+        return subprocess.run(['bash', '-eo', 'pipefail', '-c', command], env=env, cwd=self.root,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_framework_prefers_exact_local_commit_and_isolates_runner(self):
+        env = self.framework_env()
+        run = self.run_framework(env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        root = Path(Path(env['GITHUB_OUTPUT']).read_text().strip().removeprefix('path='))
+        self.assertEqual(debug.git(root, 'rev-parse', 'HEAD'), env['GITHUB_SHA'])
+        self.assertEqual((root / 'scripts/sting/debug.py').read_text(), 'pinned')
+        self.assertEqual((self.seed / 'scripts/sting/debug.py').read_text(), 'dirty')
+        log = (self.run_dir / 'ci.log').read_text()
+        self.assertIn('readiness local XiangShan-CI@', log)
+        self.assertNotIn('GitHub', log)
+        self.assertNotIn(env['CHECKOUT_TOKEN'], log + (root / '.git/config').read_text())
+        with patch.object(sys, 'stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(regression.ci_progress(self.run_dir), 0)
+            self.assertIn('CI 脚本准备', out.getvalue())
+
+    def test_framework_remote_retry_and_failure_preserve_first_error(self):
+        env = self.framework_env('build')
+        env['STING_SOURCE_SEED'] = str(self.root / 'empty')
+        # A local transport fixture stands in for the GitHub endpoint.
+        wrapper = self.root / 'timeout'
+        wrapper.write_text("""#!/bin/bash
+set -eu
+test -s "$STING_RUN_DIR/ci.log"
+test "$1" = 110
+test "$GIT_CONFIG_COUNT" = 1
+test "${10}" = "https://github.com/example/ci.git"
+echo attempt >> attempts
+if [[ $(wc -l < attempts) -eq 1 || -n "${FAIL_ALWAYS:-}" ]]; then
+  echo "Failed to connect to github.com $GIT_CONFIG_VALUE_0" >&2
+  exit 128
+fi
+exec git -C "$4" fetch -q --depth=1 "$PWD/seed/XiangShan-CI" "$GITHUB_SHA"
+""")
+        wrapper.chmod(0o700)
+        env['PATH'] = f"{self.root}:{env['PATH']}"
+        run = self.run_framework(env)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        log = self.run_dir / 'ci.log'
+        self.assertIn('retry in 2s', log.read_text())
+        self.assertIn('build ready', log.read_text())
+        self.assertNotIn('AUTHORIZATION', log.read_text() + run.stderr)
+        self.assertEqual(len((self.root / 'attempts').read_text().splitlines()), 2)
+        Path(env['GITHUB_OUTPUT']).unlink()
+        (self.root / 'attempts').unlink()
+        env.update(FAIL_ALWAYS='1', GITHUB_JOB='readiness')
+        run = self.run_framework(env)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertFalse(Path(env['GITHUB_OUTPUT']).exists())
+        self.assertEqual(len((self.root / 'attempts').read_text().splitlines()), 4)
+        with log.open('a') as stream:
+            stream.write('[time][checkout][host] report ready @abc\n[time][publish][host] [result] failure\n')
+        with patch.object(sys, 'stdout', new_callable=io.StringIO) as out:
+            self.assertEqual(regression.ci_progress(self.run_dir), 1)
+            self.assertIn('CI 脚本准备', out.getvalue())
+            self.assertIn('readiness failed Failed to connect', out.getvalue())
+            self.assertNotIn('AUTHORIZATION', out.getvalue() + log.read_text() + run.stderr)
 
     def test_seed_uses_pinned_objects_and_reuses_nested_submodules_offline(self):
         source = self.root / 'seed'

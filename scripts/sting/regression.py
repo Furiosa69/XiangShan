@@ -2855,6 +2855,16 @@ def ci_progress(directory):
     published = False
     for line in lines:
         message = re.sub(r'^(?:\[[^\]]+\]){3} ', '', line).strip()
+        if '[checkout]' in line:
+            job, _, action = message.partition(' ')
+            # The report job also checks out the framework after a failure.
+            # Preserve the original stage and error across that checkout.
+            if not failure and (job != 'report' or action.startswith('failed ')):
+                phase, detail = 'CI 脚本准备', message
+                if action.startswith('failed '):
+                    failure = action[7:]
+                    reason = ''
+            continue
         if '[publish]' in line:
             published = True
             if message.startswith('[result] '):
@@ -2874,6 +2884,8 @@ def ci_progress(directory):
         if not state:
             if '[readiness]' in line:
                 phase, detail = '预检', '检查运行环境'
+                if message == 'end' and not failure:
+                    detail = '结束，等待构建'
             if '[build]' in line and message == 'start':
                 phase, detail = '源码准备', '检查源码和构建缓存'
             if message.startswith('[cache] Git '):
