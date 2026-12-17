@@ -100,7 +100,7 @@ env -u SUB2API_API_KEY ./run.sh
 
 - `servers` 填写一个或多个在线 Runner 的短主机名，以逗号分隔，例如 `worker-a,worker-b`。留空时使用仓库变量 `STING_SERVERS`。
 - `build_host` 和 `diagnosis_host` 必须来自上述列表。编译默认使用第一台，诊断默认使用编译主机。单机只需填写 `servers`。
-- 设置 `num=2`、`selection=smallest` 运行最小的两个用例。默认重新编译 DUT 和 NEMU。
+- 设置 `num=2`、`selection=smallest` 运行最小的两个用例。
 - **STING Regression** 的 `nightly` 复用上述流程。静态分片模式需在本地配置中补充 `paths.emu`、`paths.nemu` 和对应的 `dut.commit`。定向测试在诊断主机上执行，按需配置 `ci.dramsim3_ini`。
 
 在诊断节点的仓库根目录执行以下命令，检查本机标签、密钥文件、调试规则及共享目录。此命令不发起模型请求。
@@ -108,6 +108,14 @@ env -u SUB2API_API_KEY ./run.sh
 ```shell
 STING_CI=1 STING_SERVERS="$(hostname -s)" python3 scripts/sting/debug.py ci readiness
 ```
+
+### 复用源码和编译产物
+
+手动构建和夜间任务默认使用 `ci.results/.sting-cache/`。编译节点优先从 `~/xs-env/{XiangShan-CI,XiangShan,NEMU}` 中读取匹配的 Git 提交及子模块，缺失时从 GitHub 获取。使用其他目录时，在启动 Runner 前设置 `STING_SOURCE_SEED` 指向这些仓库的父目录。工作区未提交的改动不会进入缓存。
+
+在本轮 `ci.log` 中搜索 `[cache]`。EMU 和 NEMU 分别显示 `HIT` 或 `MISS`。修改用例数量、选择方式和并发数可复用两者。修改 DUT 源码、子模块、后端、配置、有效线程数或波形开关会重编 EMU。更新 NEMU 版本或配置只重编 NEMU。工具链变更或校验失败时重编对应产物。
+
+在 `.sting/ci/build-identity.json` 中查看请求的 DUT 提交 `requested_dut_commit` 和实际编译的提交 `dut_commit`。仅变更根目录 README、`.github/` 或 `scripts/sting/` 时两者可能不同。每轮创建独立队列和日志，源码与二进制链接到对应的缓存目录。保留历史任务所引用的缓存，避免修改其中的文件。
 
 ### 查看结果
 
@@ -164,7 +172,7 @@ Run the linked examples from the XiangShan repository root.
 
 1. [Configure and build](#配置与编译). Set `dut.commit`, `paths`, and `ai.command` in [config.json](config.json). For automatic diagnosis, set `SUB2API_API_KEY`. Use `STING_DEBUG_SKILL` to override the default skill path. For Verilator, build with `GSIM=0 EMU_THREADS=8` and run with `--backend verilator`.
 2. [Run cases](#debugpy-使用方法). Use `run` to select cases by size or random seed. Set `--slots` and `--replay-slots` independently for simulations and waveform replays. Omit either option or set it to `0` for automatic scheduling. Use `targeted` with a matching source checkout and EMU to run one ELF. Select `--diff REF` for differential testing or `--no-diff` for self-checks.
-3. [Run CI](#github-actions) with a per-runner `~/.config/sting/config.json` and a private key file on the diagnosis host. Set `servers` to comma-separated host labels. The build host defaults to the first server and the diagnosis host defaults to the build host. Only counts and status appear in the STING summary.
+3. [Run CI](#github-actions) with a per-runner `~/.config/sting/config.json` and a private key file on the diagnosis host. Set `servers` to comma-separated host labels. The build host defaults to the first server and the diagnosis host defaults to the build host. Check `[cache]` in `ci.log` for independent EMU and NEMU hits. Retain referenced builds under `ci.results/.sting-cache/` for replay.
 4. [Share a queue](#regressionpy-使用方法). Run `start` on each host with the same configuration, corpus, shared results directory, and queue name. Set `--total` for the queue and `--num` per host. Check progress with `queue-status`.
 5. [Inspect results](#查看结果). Find CI runs under `ci.results` and local `run` results under `paths.results`. Use `regression.py progress --ci` for global counts and follow `ci.log` for the combined output of each run or batch. Open the run's `README.md` for individual reports. Use `run --diagnose-only` to repeat diagnosis on the latest local run.
 6. [Inspect waveforms](#ai_adapterpy-使用方法). Find the full signal name in GTKWave, then use `waveform` to extract changes between two ticks in the FST or VCD file.

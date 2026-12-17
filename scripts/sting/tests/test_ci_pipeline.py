@@ -525,5 +525,167 @@ class CIPipelineTests(unittest.TestCase):
         self.assertNotIn('pull_request:', workflow)
 
 
+    def test_configure_pins_dispatch_commit_and_resolves_nemu_once(self):
+        env = dict(GITHUB_REPOSITORY='me/project', GITHUB_REF='refs/heads/current', GITHUB_SHA='b' * 40,
+                   STING_DUT_REF='current', STING_SERVERS='node038', GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1')
+        with patch.dict(os.environ, env, clear=True), patch.object(debug, 'ci_output') as out, \
+                patch.object(debug, 'git', return_value='c' * 40 + '\trefs/heads/master') as command:
+            debug.configure()
+            values = dict(call.args for call in out.call_args_list)
+            self.assertEqual(values['dut_sha'], 'b' * 40)
+            self.assertEqual(values['nemu_sha'], 'c' * 40)
+            self.assertEqual(sum('ls-remote' in call.args for call in command.call_args_list), 1)
+            self.assertEqual(debug.resolve_ref('me/project', 'a' * 40), 'a' * 40)
+            with self.assertRaises(ValueError):
+                debug.resolve_ref('me/project', 'other')
+        text = (debug.ROOT / '.github/workflows/sting-debug.yml').read_text()
+        self.assertNotIn('submodules: recursive', text)
+        for name in ('dut_sha', 'nemu_sha'):
+            self.assertIn('needs.configure.outputs.' + name, text)
+
+    def commit(self, directory, filename, contents):
+        directory.mkdir(exist_ok=True, parents=True)
+        if not (directory / '.git').exists():
+            debug.git(directory, 'init', '-q')
+        (directory / filename).write_text(contents)
+        debug.git(directory, 'add', '--', filename)
+        debug.git(directory, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                  '-c', 'commit.gpgsign=false', 'commit', '-qm', 'test')
+        return debug.git(directory, 'rev-parse', 'HEAD')
+
+    def test_seed_uses_pinned_objects_and_reuses_nested_submodules_offline(self):
+        source = self.root / 'seed'
+        leaf = source / 'sub' / 'nested'
+        pin = self.commit(leaf, 'Top.scala', 'committed')
+        for root, child in [(source / 'sub', 'nested'), (source, 'sub')]:
+            debug.git(root, 'init', '-q')
+            debug.git(root, 'update-index', '--add', '--cacheinfo', f'160000,{pin},{child}')
+            pin = self.commit(root, '.gitmodules', f'[submodule "{child}"]\n path = {child}\n'
+                              f' url = https://github.com/example/{child}.git\n')
+        (leaf / 'Top.scala').write_text('uncommitted')
+        cache = self.root / 'cache'
+        with patch.dict(os.environ, GIT_ALLOW_PROTOCOL='file'):
+            for name, seed in [('first', source), ('second', self.root / 'absent')]:
+                mirror = debug.git_objects(cache, 'example/test', pin, [seed])
+                dest = self.root / name
+                debug.checkout_tree(cache, mirror, pin, dest, seed)
+                debug.clean_source(dest)
+                self.assertEqual((dest / 'sub/nested/Top.scala').read_text(), 'committed')
+                self.assertIn('sub/nested/Top.scala', debug.git(dest, 'ls-files', '--recurse-submodules'))
+            with self.assertRaises(subprocess.CalledProcessError):
+                debug.git_objects(cache, 'example/test', 'e' * 40, [])
+        self.assertEqual((leaf / 'Top.scala').read_text(), 'uncommitted')
+
+    def test_cache_build_reuse_invalidation_and_isolated_runs(self):
+        # Real Git repositories, Makefiles, checksums, queue creation and profile
+        # validation. Only the simulator and its thread detection are fixtures.
+        seed = self.root / 'seed'
+        dut, nemu = seed / 'XiangShan', seed / 'NEMU'
+        self.commit(dut, 'Top.scala', 'before')
+        xs = self.commit(dut, 'Makefile', """
+emu:
+	mkdir -p build/verilator-compile
+	printf 'Commit SHA is: %s, dirty: 0' "$$(git rev-parse HEAD)" > build/verilator-compile/emu
+	chmod +x build/verilator-compile/emu
+	ln -s verilator-compile/emu build/emu
+	printf 'VM_TRACE = $(if $(filter fst,$(EMU_TRACE)),1,0)\\nVM_TRACE_FST = 1\\n' > build/verilator-compile/VSimTop_classes.mk
+	echo emu >> "$$BUILD_LOG"
+""")
+        ref = self.commit(nemu, 'Makefile', """
+all:
+	mkdir -p build
+	echo ref > build/riscv64-nemu-interpreter-so
+	echo nemu >> "$$BUILD_LOG"
+riscv64-xs-ref_defconfig:
+	@true
+""")
+        corpus = self.root / 'corpus'
+        corpus.mkdir()
+        (corpus / 'filelist.txt').write_text('one.elf\ntwo.elf\n')
+        for name in ('one', 'two'):
+            (corpus / (name + '.elf')).write_bytes(b'fixture')
+        self.settings.update(corpus=str(corpus), scratch=str(self.root / 'scratch'))
+        builds = self.root / 'commands'
+        args = self.arguments
+        args.backend, args.threads, args.num, args.dut_sha, args.nemu_sha = 'verilator', 1, 1, xs, ref
+        env = dict(GIT_ALLOW_PROTOCOL='file', GITHUB_REPOSITORY='example/xs', BUILD_LOG=str(builds),
+                   STING_SOURCE_SEED=str(seed))
+        def run(number):
+            directory = self.root / f'run{number}'
+            args.root = str(directory / '.sting/ci')
+            debug.build(args)
+            return regression.load(Path(args.root) / 'build-identity.json')
+        with patch.dict(os.environ, env), patch.object(debug, 'ROOT', dut), \
+                patch.object(debug, 'deployment', return_value=self.settings), \
+                patch.object(debug, 'toolchain', return_value={'cc': 'one'}) as tools, \
+                patch.object(debug, 'check_resources') as resources, \
+                patch.object(ai_adapter, 'REPOSITORY', dut), patch.object(ai_adapter, 'SOURCE_ROOTS', [dut]), \
+                patch.object(regression, 'inspect_binary', return_value=dict(threads=1, detection='fixture')) as inspect:
+            (dut / 'scripts/sting').mkdir(parents=True)
+            (dut / 'scripts/sting/ai_adapter.py').write_text('# framework')
+            first = run(1)
+            self.assertFalse(first['cache_hit'])
+            args.num, args.selection, args.slots = 2, 'smallest', 3
+            with patch.object(debug, 'checkout_tree', side_effect=AssertionError('unexpected checkout')):
+                self.assertTrue(run(2)['cache_hit'])
+                args.dut_sha = self.commit(dut, 'README.md', 'documentation')
+                third = run(3)
+            self.assertEqual(third['dut_commit'], xs)
+            self.assertEqual(third['requested_dut_commit'], args.dut_sha)
+            self.assertEqual(resources.call_count, 1)
+            self.assertEqual(regression.load(Path(args.root) / 'config.json')['execution']['limit'], 2)
+            self.assertEqual(builds.read_text().splitlines(), ['nemu', 'emu'])
+            args.dut_sha = self.commit(dut, 'Top.scala', 'new RTL')
+            self.assertFalse(run(4)['cache_hit'])
+            args.xs_config = 'OtherConfig'
+            self.assertFalse(run(5)['cache_hit'])
+            self.assertEqual(builds.read_text().splitlines(), ['nemu', 'emu', 'emu', 'emu'])
+            (Path(args.root) / 'XiangShan/build/emu').write_bytes(b'corrupt')
+            self.assertFalse(run(6)['cache_hit'])
+            self.assertTrue(run(7)['cache_hit'])
+            tools.return_value = {'cc': 'two'}
+            self.assertFalse(run(8)['cache_hit'])
+            self.assertEqual(builds.read_text().splitlines()[-2:], ['nemu', 'emu'])
+            args.nemu_sha = self.commit(nemu, 'ref.c', 'new reference')
+            ninth = run(9)
+            self.assertTrue(ninth['cache_hit'])
+            self.assertFalse(ninth['nemu_cache_hit'])
+            self.assertEqual(builds.read_text().splitlines()[-1], 'nemu')
+            self.assertEqual(regression.load(Path(args.root) / 'profile.sources.json')['nemu_commit'], args.nemu_sha)
+            self.assertEqual(builds.read_text().splitlines().count('nemu'), 3)
+            self.assertEqual(regression.digest(first['artifacts']['emu']['path']), first['artifacts']['emu']['sha256'])
+            args.trace = False
+            with patch.object(debug, 'native_make', side_effect=RuntimeError('build stopped')):
+                with self.assertRaisesRegex(RuntimeError, 'build stopped'):
+                    run(10)
+            self.assertFalse(run(11)['cache_hit'])
+            self.assertTrue(run(12)['cache_hit'])
+            args.threads = 3
+            inspect.return_value = dict(threads=3, detection='fixture')
+            self.assertFalse(run(13)['cache_hit'])
+            self.assertTrue(run(14)['cache_hit'])
+            (Path(args.root) / 'NEMU/build/riscv64-nemu-interpreter-so').write_bytes(b'corrupt')
+            last = run(15)
+            self.assertFalse(last['nemu_cache_hit'])
+            self.assertTrue(last['cache_hit'])
+
+    def test_cache_writer_excludes_concurrent_clients_and_releases_on_failure(self):
+        with self.assertRaisesRegex(RuntimeError, 'busy'):
+            with debug.cache_writer(self.root), patch.object(debug.time, 'monotonic', side_effect=[0, 301]):
+                with debug.cache_writer(self.root):
+                    self.fail('second writer admitted')
+        with debug.cache_writer(self.root):
+            self.assertTrue((self.root / 'writer.lock/owner').is_file())
+        self.assertFalse((self.root / 'writer.lock').exists())
+
+    def test_toolchain_fingerprint_changes_with_flags_but_ignores_secrets(self):
+        with patch.object(debug.shutil, 'which', return_value=None), patch.dict(os.environ, {}, clear=True):
+            first = debug.toolchain('gsim')
+            os.environ.update(SUB2API_API_KEY='local-secret', GITHUB_RUN_ID='different')
+            self.assertEqual(first, debug.toolchain('gsim'))
+            os.environ['CXXFLAGS'] = '-O1'
+            self.assertNotEqual(first, debug.toolchain('gsim'))
+
+
 if __name__ == '__main__':
     unittest.main()

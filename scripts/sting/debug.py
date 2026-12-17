@@ -668,22 +668,27 @@ def replay_settings(config):
     return result
 
 
+def tracked_sources(root):
+    sources = {}
+    listing = subprocess.run(['git', '-c', f'safe.directory={root}', '-C', str(root),
+                              'ls-files', '--recurse-submodules', '-z'],
+                             capture_output=True, check=True, timeout=30).stdout
+    listing += subprocess.run(['git', '-c', f'safe.directory={root}', '-C', str(root),
+                               'ls-files', '--others', '--exclude-standard', '-z'],
+                              capture_output=True, check=True, timeout=30).stdout
+    for relative in listing.decode().split('\0'):
+        path = root / relative
+        if (relative and not ai_adapter.is_debug_runtime_source(path) and
+                ai_adapter.allowed_tool_source(path, [root])):
+            sources[str(path.resolve())] = regression.digest(path)
+    return sources
+
+
 def source_snapshot(config):
     sources = {}
     for root in ai_adapter.SOURCE_ROOTS:
-        if not root.exists():
-            continue
-        listing = subprocess.run(['git', '-c', f'safe.directory={root}', '-C', str(root),
-                                  'ls-files', '--recurse-submodules', '-z'],
-                                 capture_output=True, check=True, timeout=30).stdout
-        listing += subprocess.run(['git', '-c', f'safe.directory={root}', '-C', str(root),
-                                   'ls-files', '--others', '--exclude-standard', '-z'],
-                                  capture_output=True, check=True, timeout=30).stdout
-        for relative in listing.decode().split('\0'):
-            path = root / relative
-            if (relative and not ai_adapter.is_debug_runtime_source(path) and
-                    ai_adapter.allowed_tool_source(path, [root])):
-                sources[str(path.resolve())] = regression.digest(path)
+        if root.exists():
+            sources.update(tracked_sources(root))
     if ai_adapter.REPOSITORY in ai_adapter.SOURCE_ROOTS:
         for path in build_resources(ai_adapter.REPOSITORY):
             sources[str(path)] = regression.digest(path)
@@ -3002,9 +3007,10 @@ def deployment():
 
 def bind_sources(root):
     root = Path(root)
-    os.environ.update(STING_DUT_ROOT=str(root / 'XiangShan'), STING_NEMU_ROOT=str(root / 'NEMU'))
-    ai_adapter.REPOSITORY = root / 'XiangShan'
-    ai_adapter.SOURCE_ROOTS = [root / 'XiangShan', root / 'NEMU']
+    dut, nemu = (root / 'XiangShan').resolve(), (root / 'NEMU').resolve()
+    os.environ.update(STING_DUT_ROOT=str(dut), STING_NEMU_ROOT=str(nemu))
+    ai_adapter.REPOSITORY = dut
+    ai_adapter.SOURCE_ROOTS = [dut, nemu]
 
 
 def git(path, *arguments):
@@ -3028,8 +3034,9 @@ def configure():
     identifier = regression.result_name('ci-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'])
     for key in ('build_labels', 'diagnosis_labels'):
         ci_output(key, settings[key])
-    for key in ('nemu_repository', 'nemu_ref'):
-        ci_output(key, public[key])
+    if 'STING_DUT_REF' in os.environ:
+        ci_output('dut_sha', resolve_ref(os.environ['GITHUB_REPOSITORY'], os.environ['STING_DUT_REF']))
+        ci_output('nemu_sha', resolve_ref(public['nemu_repository'], public['nemu_ref']))
     ci_output('run_dir', identifier)
     ci_output('matrix', dict(include=[dict(server=server['name'], labels=server['labels'])
                                      for server in settings['servers']]))
@@ -3085,47 +3092,379 @@ def runtime_config(settings, root, commit, arguments):
     return regression.validate(config)
 
 
+# A bare repository per upstream keeps pinned objects independent of the developer's
+# worktree. Only the hosted configure job resolves moving branch names.
+def github_url(repository):
+    if not re.fullmatch(r'[\w.-]+/[\w.-]+', repository) or '..' in repository:
+        raise ValueError('invalid GitHub repository')
+    return f'https://github.com/{repository}.git'
+
+
+def revision(value):
+    if not re.fullmatch('[0-9a-f]{40}', value):
+        raise ValueError('expected a full commit SHA')
+    return value
+
+
+def resolve_ref(repository, ref):
+    if re.fullmatch('[0-9a-fA-F]{40}', ref):
+        return ref.lower()
+    branch = ref.removeprefix('refs/heads/')
+    if (repository == os.environ.get('GITHUB_REPOSITORY') and
+            os.environ.get('GITHUB_REF') == 'refs/heads/' + branch):
+        return revision(os.environ['GITHUB_SHA'])
+    name = 'refs/heads/' + branch
+    git(ROOT, 'check-ref-format', name)
+    result = git(ROOT, 'ls-remote', '--exit-code', '--refs', github_url(repository), name)
+    sha, actual = result.split()
+    if actual != name:
+        raise ValueError('unexpected remote branch')
+    return revision(sha)
+
+
+def cache_key(inputs):
+    return hashlib.sha256(regression.canonical(inputs)).hexdigest()
+
+
+def git_objects(cache, repository, commit, seeds):
+    """Pin the exact commit, preferring local Git objects even in a dirty checkout."""
+    url = github_url(repository)
+    commit = revision(commit)
+    mirror = cache / 'git' / cache_key(repository.lower())
+    mirror.mkdir(parents=True, exist_ok=True)
+    if not (mirror / 'HEAD').exists():
+        git(mirror, 'init', '--bare', '-q')
+    ref = f'refs/sting/{commit}'
+    if subprocess.run(['git', '-C', mirror, 'rev-parse', '--verify', '-q', ref],
+                      capture_output=True, text=True).stdout.strip() == commit:
+        git(mirror, 'cat-file', '-e', commit + '^{commit}')
+        return mirror
+    for source in [*seeds, url]:
+        if isinstance(source, Path):
+            if not (source / '.git').exists():
+                continue
+            # The workflow's sparse framework clone may only have STING blobs.
+            if subprocess.run(['git', '-C', source, 'config', '--get', 'remote.origin.promisor'],
+                              capture_output=True).stdout.strip() == b'true':
+                continue
+            if subprocess.run(
+                    ['git', '-C', source, 'cat-file', '-e', commit + '^{commit}'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                continue
+        print(f'[cache] Git {repository}@{commit[:10]} from {"local" if source != url else "GitHub"}', flush=True)
+        try:
+            git(mirror, 'fetch', '-q', '--no-tags', '--no-recurse-submodules', '--depth=1',
+                str(source), f'{commit}:{ref}')
+        except subprocess.CalledProcessError:
+            if source == url:
+                raise
+            continue
+        if git(mirror, 'rev-parse', ref + '^{commit}') != commit:
+            raise ValueError('unexpected Git object')
+        return mirror
+
+
+def checkout_tree(cache, mirror, commit, path, seed, depth=0):
+    """Materialize a standalone checkout including nested, pinned gitlinks."""
+    if depth > 32:
+        raise ValueError('excessive submodule nesting')
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, 'init', '-q')
+    git(path, 'fetch', '-q', '--no-tags', '--depth=1', str(mirror), 'refs/sting/' + revision(commit))
+    git(path, 'checkout', '-q', '--detach', commit)
+    modules = path / '.gitmodules'
+    if not modules.is_file() or not modules.stat().st_size:
+        return
+    if modules.is_symlink():
+        raise ValueError('invalid .gitmodules')
+    # Use gitlinks, not branch settings from .gitmodules. Never fetch arbitrary
+    # file paths, helpers or hosts supplied by a DUT checkout.
+    entries = git(path, 'config', '-f', '.gitmodules', '--get-regexp', r'^submodule\..*\.path$')
+    for entry in entries.splitlines():
+        key, relative = entry.split(maxsplit=1)
+        if not re.fullmatch(r'[\w./-]+', relative) or (path / relative) != (path / relative).resolve():
+            raise ValueError('unsafe submodule path')
+        child = path / relative
+        if not child.is_relative_to(path) or child == path:
+            raise ValueError('invalid submodule directory')
+        record = git(path, 'ls-tree', 'HEAD', '--', relative)
+        if not record.startswith('160000 commit '):
+            continue
+        pin = revision(record.split()[2])
+        origin = git(path, 'config', '-f', '.gitmodules', '--get', key[:-4] + 'url')
+        repo = re.fullmatch(r'(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)', origin)
+        if not repo:
+            raise ValueError(f'unsupported submodule origin for {relative}')
+        repo = repo[1].removesuffix('.git')
+        git(path, 'submodule', 'init', '-q', '--', relative)
+        objects = git_objects(cache, repo, pin, [seed / relative])
+        checkout_tree(cache, objects, pin, child, seed / relative, depth + 1)
+    git(path, 'submodule', 'absorbgitdirs')
+
+
+def dut_inputs(mirror, commit):
+    # Hash the complete tracked tree, including all gitlink IDs. Only known
+    # non-build files may differ from the commit embedded in a reused EMU.
+    listing = []
+    for row in git(mirror, 'ls-tree', '-r', revision(commit)).splitlines():
+        path = row.split('\t', 1)[1]
+        if path not in ('README.md', 'README.zh-cn.md') and not path.startswith(('.github/', 'scripts/sting/')):
+            listing.append(row)
+    if not listing:
+        raise ValueError('empty DUT build tree')
+    return cache_key(listing)
+
+
+def toolchain(backend=None):
+    tools = ['make', 'cc', 'c++', 'gcc', 'g++', 'clang', 'clang++', 'ld', 'ar']
+    variables = ['CC', 'CXX', 'CFLAGS', 'CPPFLAGS', 'CXXFLAGS', 'LDFLAGS', 'LD_LIBRARY_PATH',
+                 'LIBRARY_PATH', 'CPATH', 'CPLUS_INCLUDE_PATH', 'RISCV', 'CROSS_COMPILE', 'MAKEFLAGS']
+    if backend:
+        tools += ['java', 'mill', 'firtool']
+        tools += [os.environ.get('GSIM_BIN', 'gsim')] if backend == 'gsim' else ['verilator', 'verilator_bin']
+        variables += ['GSIM_HOME', 'GSIM_FLAGS', 'VERILATOR_ROOT', 'VERILATOR_FLAGS', 'FIRTOOL',
+                      'JAVA_HOME', 'JAVA_TOOL_OPTIONS', 'MILL_VERSION', 'MILL_BUILD_ARGS', 'NUM_CORES',
+                      'WITH_DRAMSIM3', 'DRAMSIM3_HOME', 'WITH_IOMMU', 'WITH_YUQUAN', 'WITH_MCSIM',
+                      'DEBUG_ARGS', 'SIM_ARGS', 'EMU_CXXFLAGS', 'EMU_LDFLAGS', 'EMU_TRACE']
+    inputs = {k: os.environ.get(k) for k in variables}
+    for name in ('CC', 'CXX', 'FIRTOOL'):
+        if inputs.get(name):
+            tools.append(shlex.split(inputs[name])[0])
+    binaries = {}
+    for name in sorted(set(tools)):
+        binary = shutil.which(name)
+        binaries[name] = [str(Path(binary).resolve()), regression.digest(binary)] if binary else None
+    cpu = regression.read('/proc/cpuinfo').split('\n\n')[0].splitlines()
+    return dict(tools=binaries, environment=cache_key(inputs), arch=os.uname().machine,
+                cpu=[line for line in cpu if line.startswith(('model name', 'flags'))])
+
+
+def cached_component(cache, inputs, settings, arguments):
+    key = cache_key(inputs)
+    name = inputs['component']
+    index = cache / (key + '.json')
+    if not index.is_file():
+        return None
+    try:
+        record = regression.load(index)
+        bundle = cache / 'builds' / regression.name(record['id'])
+        if bundle.resolve() != bundle or regression.digest(bundle / 'identity.json') != record['sha256']:
+            raise ValueError('invalid build index')
+        identity = regression.load(bundle / 'identity.json')
+        if identity['inputs'] != inputs:
+            raise ValueError('build inputs changed')
+        path = bundle / name
+        if path.resolve() != path or git(path, 'rev-parse', 'HEAD') != identity['commit']:
+            raise ValueError('cached source HEAD changed')
+        git(path, 'diff', '--quiet', 'HEAD', '--ignore-submodules=untracked')
+        if git(path, 'submodule', 'status', '--recursive') != identity['submodules']:
+            raise ValueError('cached submodule changed')
+        if name == 'NEMU':
+            if (identity['commit'] != inputs['commit'] or
+                    regression.digest(path / 'build/riscv64-nemu-interpreter-so') != identity['sha256']):
+                raise ValueError('cached NEMU changed')
+            verify_reference_sources(identity)
+        else:
+            config = runtime_config(settings, bundle, identity['commit'], arguments)
+            if regression.digest(bundle / 'profile.json') != identity['sha256']:
+                raise ValueError('cached EMU profile changed')
+            profile = load_profile(bundle / 'profile.json', config, arguments.backend)
+            if (profile['format'] != ('fst' if arguments.trace else None) or
+                    profile['threads'] != inputs['threads'] or
+                    Path(profile['emu']) != Path(config['paths']['emu']).resolve()):
+                raise ValueError('cached EMU verification failed')
+        return bundle, identity
+    except ERRORS as error:
+        print(f'[cache] rejected {key[:12]}: {error}', flush=True)
+        return None
+
+
+def verify_reference_sources(identity):
+    for path, expected in identity['sources'].items():
+        if regression.digest(path) != expected:
+            raise ValueError(f'NEMU build input changed: {path}')
+
+
+def native_make(settings, root, arguments, component):
+    environment = os.environ.copy()
+    for key in ('SUB2API_API_KEY', 'STING_API_KEY_FILE', 'GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OUTPUT',
+                'GITHUB_STEP_SUMMARY', 'NOOP_HOME', 'NEMU_HOME'):
+        environment.pop(key, None)
+    # Cached EMUs load the independently built reference at runtime via --diff.
+    for project, key in [('XiangShan', 'NOOP_HOME'), ('NEMU', 'NEMU_HOME')]:
+        if (root / project).is_dir():
+            environment[key] = str(root / project)
+    jobs = f'-j{settings["compiler_jobs"]}'
+    if component == 'NEMU':
+        commands = [['make', settings['nemu_config']], ['make', jobs]]
+    else:
+        gsim = arguments.backend == 'gsim'
+        commands = [['make', 'gsim' if gsim else 'emu', f'CONFIG={arguments.xs_config}', f'GSIM={int(gsim)}',
+                     f'EMU_THREADS={1 if gsim else arguments.threads}',
+                     'EMU_TRACE=fst' if arguments.trace else 'EMU_TRACE=0', jobs]]
+    for command in commands:
+        subprocess.run(command, cwd=root / component, env=environment, check=True)
+
+
+def build_component(cache, inputs, settings, arguments, objects, commit, seed):
+    # A generation has a permanent path because the sealed profile contains
+    # absolute source paths. Only publish its index after successful validation.
+    bundle = cache / 'builds' / uuid.uuid4().hex
+    name = inputs['component']
+    path = bundle / name
+    checkout_tree(cache, objects, commit, path, seed)
+    clean_source(path)
+    identity = dict(inputs=inputs, commit=commit, submodules=git(path, 'submodule', 'status', '--recursive'),
+                    framework_commit=git(ROOT, 'rev-parse', 'HEAD'))
+    if name == 'NEMU':
+        identity['sources'] = tracked_sources(path)
+        native_make(settings, bundle, arguments, name)
+        verify_reference_sources(identity)
+        binary = path / 'build/riscv64-nemu-interpreter-so'
+        if not binary.stat().st_size:
+            raise ValueError('empty NEMU library')
+        identity['sha256'] = regression.digest(binary)
+    else:
+        bind_sources(bundle)
+        config = runtime_config(settings, bundle, commit, arguments)
+        regression.write_json(bundle / 'before.json', source_snapshot(config))
+        native_make(settings, bundle, arguments, name)
+        profile = seal_profile(config, bundle / 'before.json', config['paths']['emu'], arguments.backend,
+                               'fst' if arguments.trace else None, bundle / 'profile.json',
+                               path / f'build/{arguments.backend}-compile')
+        if profile['threads'] != inputs['threads']:
+            raise ValueError('built EMU thread count differs from requested count')
+        identity['sha256'] = regression.digest(bundle / 'profile.json')
+    regression.write_json(bundle / 'identity.json', identity)
+    regression.write_json(cache / (cache_key(inputs) + '.json'), dict(
+        id=bundle.name, sha256=regression.digest(bundle / 'identity.json')))
+    return bundle, identity
+
+
+def prepare_cached_build(settings, arguments, cache, root):
+    dut_sha, nemu_sha = revision(arguments.dut_sha), revision(arguments.nemu_sha)
+    seed = Path(os.environ.get('STING_SOURCE_SEED', '~/xs-env')).expanduser().resolve()
+    repo = os.environ['GITHUB_REPOSITORY']
+    dut = git_objects(cache, repo, dut_sha, [seed / 'XiangShan-CI', seed / 'XiangShan', ROOT])
+    nemu = dict(schema=1, component='NEMU', repository=settings['nemu_repository'], commit=nemu_sha,
+                config=settings['nemu_config'], toolchain=toolchain())
+    emu = dict(schema=1, component='XiangShan', repo=repo, tree=dut_inputs(dut, dut_sha),
+               backend=arguments.backend, config=arguments.xs_config, trace=arguments.trace,
+               threads=1 if arguments.backend == 'gsim' else arguments.threads, toolchain=toolchain(arguments.backend))
+    model = cached_component(cache, emu, settings, arguments)
+    reference = cached_component(cache, nemu, settings, arguments)
+    for name, entry, params in [('EMU', model, emu), ('NEMU', reference, nemu)]:
+        print(f'[cache] {name} {"HIT" if entry else "MISS"} {cache_key(params)[:12]}', flush=True)
+    if not model or not reference:
+        Path(settings['scratch']).mkdir(parents=True, exist_ok=True)
+        check_resources(runtime_config(settings, root, dut_sha, arguments), settings['compiler_jobs'])
+    if not reference:
+        objects = git_objects(cache, settings['nemu_repository'], nemu_sha, [seed / 'NEMU'])
+        ref, library = build_component(cache, nemu, settings, arguments, objects, nemu_sha, seed / 'NEMU')
+    else:
+        ref, library = reference
+    bundle, xs = model or build_component(cache, emu, settings, arguments, dut, dut_sha, seed / 'XiangShan')
+    (root / 'XiangShan').symlink_to(bundle / 'XiangShan')
+    (root / 'NEMU').symlink_to(ref / 'NEMU')
+    (root / 'before.json').symlink_to(bundle / 'before.json')
+    bind_sources(root)
+    # Keep both original seals intact. Each queue receives a new manifest
+    # binding the verified model to this run's exact reference sources.
+    profile = regression.load(bundle / 'profile.json')
+    snapshot = regression.load(profile['source_manifest'])
+    snapshot['sources'].update(library['sources'])
+    snapshot['nemu_commit'] = nemu_sha
+    snapshot['nemu_sha256'] = library['sha256']
+    manifest = root / 'profile.sources.json'
+    regression.write_json(manifest, snapshot)
+    profile.update(source_manifest=str(manifest), source_manifest_sha256=regression.digest(manifest))
+    regression.write_json(root / 'profile.json', profile)
+    return dict(requested_dut_commit=dut_sha, dut_commit=xs['commit'], nemu_commit=nemu_sha,
+                dut_submodules=xs['submodules'], nemu_submodules=library['submodules'],
+                nemu_config=settings['nemu_config'], cache_key=cache_key(emu), cache_hit=bool(model),
+                nemu_cache_key=cache_key(nemu), nemu_cache_hit=bool(reference),
+                build_framework_commit=xs['framework_commit'], nemu_sha256=library['sha256'])
+
+
+@contextlib.contextmanager
+def cache_writer(cache):
+    # NFS is mounted with nolock. mkdir is atomic across clients, flock is not.
+    lock = cache / 'writer.lock'
+    deadline = time.monotonic() + 300
+    while True:
+        try:
+            lock.mkdir()
+            break
+        except FileExistsError:
+            if regression.STOP.is_set() or time.monotonic() >= deadline:
+                raise RuntimeError(f'cache writer busy, check active builds and {lock}')
+            time.sleep(2)
+    try:
+        (lock / 'owner').write_text(f'{socket.gethostname()} pid={os.getpid()} run={os.getenv("GITHUB_RUN_ID", "")}\n')
+        yield
+    finally:
+        (lock / 'owner').unlink(missing_ok=True)
+        lock.rmdir()
+
+
 def build(arguments):
     settings = deployment()
     root = Path(arguments.root)
     root.mkdir(parents=True, exist_ok=False)
     shutil.copytree(ROOT / 'scripts/sting', root / 'framework/scripts/sting',
                     ignore=shutil.ignore_patterns('__pycache__'))
-    for name, source in [('XiangShan', arguments.dut_checkout), ('NEMU', arguments.nemu_checkout)]:
-        source = Path(source).resolve(strict=True)
-        clean_source(source)
-        shutil.move(str(source), root / name)
+    if getattr(arguments, 'dut_sha', None) and arguments.nemu_sha:
+        cache = Path(settings['results']).resolve() / '.sting-cache' / cache_key(os.environ['GITHUB_REPOSITORY'])
+        cache.parent.mkdir(exist_ok=True, mode=0o700)
+        cache.mkdir(exist_ok=True, mode=0o700)
+        if (cache.resolve() != cache or cache.stat().st_uid != os.getuid() or cache.stat().st_mode & 0o022 or
+                cache.parent.stat().st_uid != os.getuid() or cache.parent.stat().st_mode & 0o022):
+            raise ValueError('unsafe shared build cache directory')
+        # A single writer publishes the index only after all build checks pass.
+        # Hits reference stable generations, never the mutable index or a previous run.
+        with cache_writer(cache):
+            identity = prepare_cached_build(settings, arguments, cache, root)
+    else:
+        if not arguments.dut_checkout or not arguments.nemu_checkout:
+            raise ValueError('provide both pinned SHAs or two independent checkouts')
+        for name, source in [('XiangShan', arguments.dut_checkout), ('NEMU', arguments.nemu_checkout)]:
+            source = Path(source).resolve(strict=True)
+            clean_source(source)
+            shutil.move(str(source), root / name)
+        identity = compile_checkout(settings, root, arguments)
+    config = runtime_config(settings, root, identity['dut_commit'], arguments)
+    regression.write_json(root / 'config.json', config)
+    identity['framework_commit'] = git(ROOT, 'rev-parse', 'HEAD')
+    identity['artifacts'] = regression.artifact_info(config)
+    if 'nemu_sha256' in identity:
+        if identity['artifacts']['nemu']['sha256'] != identity['nemu_sha256']:
+            raise ValueError('NEMU binary changed before queue creation')
+        if identity['artifacts']['emu']['sha256'] != regression.load(root / 'profile.json')['emu_sha256']:
+            raise ValueError('EMU changed before queue creation')
+    regression.write_json(root / 'build-identity.json', identity)
+    frozen = regression.queue_config(config, arguments.selection, arguments.num, arguments.selection_seed)
+    regression.SharedQueue.join(frozen, 'tests')
+    print(f'CI build and queue sealed: {root}', flush=True)
+
+
+def compile_checkout(settings, root, arguments):
     bind_sources(root)
     commit = git(root / 'XiangShan', 'rev-parse', 'HEAD')
     config = runtime_config(settings, root, commit, arguments)
     Path(settings['scratch']).mkdir(parents=True, exist_ok=True)
     check_resources(config, settings['compiler_jobs'])
-    regression.write_json(root / 'config.json', config)
     regression.write_json(root / 'before.json', source_snapshot(config))
     identity = dict(dut_commit=commit, nemu_commit=git(root / 'NEMU', 'rev-parse', 'HEAD'),
                     nemu_config=settings['nemu_config'], framework_commit=git(ROOT, 'rev-parse', 'HEAD'),
                     dut_submodules=git(root / 'XiangShan', 'submodule', 'status', '--recursive'),
                     nemu_submodules=git(root / 'NEMU', 'submodule', 'status', '--recursive'))
-    regression.write_json(root / 'build-identity.json', identity)
-    environment = dict(os.environ, NOOP_HOME=str(root / 'XiangShan'), NEMU_HOME=str(root / 'NEMU'))
-    for key in ('SUB2API_API_KEY', 'STING_API_KEY_FILE', 'GH_TOKEN', 'GITHUB_OUTPUT', 'GITHUB_STEP_SUMMARY'):
-        environment.pop(key, None)
-    jobs = f'-j{settings["compiler_jobs"]}'
-    subprocess.run(['make', settings['nemu_config']], cwd=root / 'NEMU', env=environment, check=True)
-    subprocess.run(['make', jobs], cwd=root / 'NEMU', env=environment, check=True)
+    native_make(settings, root, arguments, 'NEMU')
+    native_make(settings, root, arguments, 'XiangShan')
     backend = config['simulation']['backend']
-    gsim = backend == 'gsim'
-    subprocess.run(['make', 'gsim' if gsim else 'emu', f'CONFIG={arguments.xs_config}', f'GSIM={int(gsim)}',
-                    f'EMU_THREADS={1 if gsim else arguments.threads}', 'EMU_TRACE=fst' if arguments.trace else 'EMU_TRACE=0', jobs],
-                   cwd=root / 'XiangShan', env=environment, check=True)
     seal_profile(config, root / 'before.json', config['paths']['emu'], backend,
                         'fst' if arguments.trace else None, root / 'profile.json',
                         root / f'XiangShan/build/{backend}-compile')
-    identity['artifacts'] = regression.artifact_info(config)
-    regression.write_json(root / 'build-identity.json', identity)
-    frozen = regression.queue_config(config, arguments.selection, arguments.num, arguments.selection_seed)
-    regression.SharedQueue.join(frozen, 'tests')
-    print(f'CI build and queue sealed: {root}', flush=True)
+    return identity
 
 
 def worker(arguments):
@@ -3234,8 +3573,10 @@ def ci_arguments(parser):
         'readiness', 'build', 'worker', 'diagnose', 'publish', 'targeted', 'plan', 'run', 'finalize'])
     build_parser = commands.add_parser('build')
     build_parser.add_argument('--root', required=True)
-    build_parser.add_argument('--dut-checkout', required=True)
-    build_parser.add_argument('--nemu-checkout', required=True)
+    build_parser.add_argument('--dut-checkout')
+    build_parser.add_argument('--nemu-checkout')
+    build_parser.add_argument('--dut-sha')
+    build_parser.add_argument('--nemu-sha')
     build_parser.add_argument('--xs-config', default='DefaultConfig')
     build_parser.add_argument('--backend', choices=['verilator', 'gsim'], default='verilator')
     build_parser.add_argument('--threads', type=regression.positive, default=8)
