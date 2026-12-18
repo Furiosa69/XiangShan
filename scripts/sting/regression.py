@@ -2234,11 +2234,13 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
 
 def analyze_groups(directory, config, groups, source_references, ai_slots, on_result=None):
     """Run independent adapters with a single progress writer and stable report ordering."""
+    if not groups:
+        return []
     import debug
     ai = config['ai']
     checkpoint_root = directory / 'diagnosis-checkpoints'
     checkpoint_root.mkdir(exist_ok=True)
-    skill_identity = ai_adapter.load_debug_skill()['sha256']
+    skill_identity = ai_adapter.load_debug_skill()['sha256'] if ai['enabled'] else None
 
     def new_item(group):
         return dict(fingerprint=group['fingerprint'], status='pending_human_review',
@@ -2356,8 +2358,6 @@ def analyze_groups(directory, config, groups, source_references, ai_slots, on_re
 
     # Keep at most ai_slots futures in flight, including on large static regressions.
     workers = min(ai_slots, len(groups)) if ai['enabled'] else 1
-    if not groups:
-        return []
     result = [None] * len(groups)
     active = {}
     submitted = failed = 0

@@ -25,6 +25,13 @@ def executable_elf(payload=b'\x13\x00\x00\x00', memory_size=32, physical=0x80000
     return header + segment + b'\x00' * (4096 - len(header) - len(segment)) + payload
 
 
+def temporary_debug_skill(root):
+    # Exercise the real skill loader and checkpoint hash without a user's Codex installation.
+    skill = root / 'SKILL.md'
+    skill.write_text('STING test rules for sting-debug-v1\n')
+    return patch.dict(os.environ, STING_DEBUG_SKILL=str(skill))
+
+
 class RegressionTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix='sting-test-')
@@ -48,10 +55,23 @@ class RegressionTests(unittest.TestCase):
         self.cpu = min(os.sched_getaffinity(0))
         self.slot = dict(cpu=self.cpu, node=0, socket='0', core=str(self.cpu))
         regression.STOP.clear()
+        self.skill = temporary_debug_skill(self.root)
+        self.skill.start()
 
     def tearDown(self):
+        self.skill.stop()
         regression.STOP.clear()
         self.temporary.cleanup()
+
+    def test_debug_skill_required_only_for_enabled_ai_with_groups(self):
+        groups = [dict(fingerprint='example', members=['case'])]
+        with patch.dict(os.environ, STING_DEBUG_SKILL=str(self.root / 'missing.md')):
+            result = regression.analyze_groups(self.root, self.config, groups, (), 1)
+            self.assertIn('AI 诊断未启用', result[0]['diagnosis'])
+            self.config['ai']['enabled'] = True
+            self.assertEqual(regression.analyze_groups(self.root, self.config, [], (), 1), [])
+            with self.assertRaisesRegex(RuntimeError, 'cannot load STING debug skill'):
+                regression.analyze_groups(self.root, self.config, groups, (), 1)
 
     def test_live_reports_visible_before_parallel_ai_finishes_and_reused_on_resume(self):
         state = self.root / '.sting'

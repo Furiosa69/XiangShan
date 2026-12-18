@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT))
 import ai_adapter
 import debug
 import regression
-from test_regression import executable_elf
+from test_regression import executable_elf, temporary_debug_skill
 
 
 def claim_worker(directory, token):
@@ -327,7 +327,8 @@ class SharedQueueTests(unittest.TestCase):
             "\\n# 其它信息\\nsting-debug-v1 pending_human_review。')"])
         override_path = self.root / 'diagnosis-config.json'
         regression.write_json(override_path, overrides)
-        self.assertEqual(regression.diagnose(queue.directory, override_path), 0)
+        with temporary_debug_skill(self.root):
+            self.assertEqual(regression.diagnose(queue.directory, override_path), 0)
         report = regression.load(queue.directory / 'diagnosis.json')
         self.assertTrue(report['enabled'])
         self.assertEqual(len(report['groups']), 1)
