@@ -9,8 +9,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -605,25 +606,24 @@ class ReplayTests(unittest.TestCase):
                 debug.replay_settings(dict(replay={key: value}))
 
     def test_proc_readonly_stdin_is_skipped_and_writable_permission_is_reported(self):
-        original_glob = Path.glob
-        original_stat = Path.stat
-        inspected = []
-        def descriptors(path, pattern):
-            if str(path) == '/proc/123/fd':
-                return iter([path / '0', path / '1'])
-            return original_glob(path, pattern)
+        stdin = SimpleNamespace(name='0', stat=Mock())
+        stdout = SimpleNamespace(name='1', stat=Mock(side_effect=PermissionError))
+        descriptors = Mock(spec=Path)
+        descriptors.glob.return_value = [stdin, stdout]
+
+        def case_path(path):
+            # Leave workspace traversal to pathlib, including rglob's internal calls to glob.
+            return descriptors if str(path) == '/proc/123/fd' else Path(path)
+
         def proc_read(path, default=''):
             return 'flags:\t01' if str(path).endswith('fdinfo/1') else ''
-        def descriptor_stat(path, *arguments, **options):
-            if str(path).startswith('/proc/123/fd/'):
-                inspected.append(path.name)
-                raise PermissionError(str(path))
-            return original_stat(path, *arguments, **options)
+
         warnings = set()
-        with patch.object(Path, 'glob', descriptors), patch.object(Path, 'stat', descriptor_stat), \
+        with patch.object(debug, 'Path', side_effect=case_path), \
                 patch.object(regression, 'read', side_effect=proc_read):
             self.assertGreater(debug.case_disk_bytes(self.root, 123, warnings), 0)
-        self.assertEqual(inspected, ['1'])
+        stdin.stat.assert_not_called()
+        stdout.stat.assert_called_once_with()
         self.assertTrue(any('partial' in message for message in warnings))
 
     def test_workspace_permission_errors_are_not_hidden(self):

@@ -16,4 +16,21 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - run: python3 -m unittest discover -s scripts/sting/tests -v
+      - name: Run STING unit tests
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+          import unittest
+
+          print(sys.version, flush=True)
+          suite = unittest.defaultTestLoader.discover('scripts/sting/tests')
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          for test, traceback in result.failures + result.errors:
+              errors = re.findall(r'^[\w.]+(?:Error|Exception)\b.*', traceback, re.MULTILINE)
+              reason = errors[-1] if errors else traceback.strip().splitlines()[-1]
+              message = f'{test.id()} — {reason}'[:500]
+              message = message.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
+              print(f'::error title=STING Framework Checks::{message}')
+          sys.exit(not result.wasSuccessful() or not result.testsRun)
+          PY
