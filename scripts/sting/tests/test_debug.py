@@ -241,7 +241,14 @@ class DebugEntryTests(unittest.TestCase):
 
     def test_build_respects_cpu_quota(self):
         self.build_resource_mocks(quota='400000 100000')
-        with self.assertRaisesRegex(RuntimeError, 'job_ceiling=2'):
+        debug.check_resources(self.config, 3)
+        with self.assertRaisesRegex(RuntimeError, 'job_ceiling=3'):
+            debug.check_resources(self.config, 4)
+
+    def test_build_allows_ninety_percent_of_single_threaded_cpuset(self):
+        self.build_resource_mocks(cpus='0,2,4,6,8,10,12,14')
+        debug.check_resources(self.config, 7)
+        with self.assertRaisesRegex(RuntimeError, 'job_ceiling=7'):
             debug.check_resources(self.config, 8)
 
     def test_build_respects_cpuset_and_physical_core_count(self):

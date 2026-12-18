@@ -29,6 +29,8 @@ make -f scripts/sting/debug.mk emu STING_CONFIG=scripts/sting/config.json GSIM=1
 
 使用 Verilator 时，将 `GSIM=1` 替换为 `GSIM=0 EMU_THREADS=8`，运行时指定 `--backend verilator`。
 
+本地用 `STING_JOBS`、CI 用 `ci.compiler_jobs` 指定编译并行度。上限取可用物理核数与有效 CPU 配额的 90%（向下取整）中的较小值。
+
 ### debug.py 使用方法
 
 按文件大小选取最小的两个用例。仿真和波形重放根据空闲物理核、单个 EMU 的线程数、可用内存、磁盘空间及 cgroup 配额动态调度。
@@ -83,10 +85,12 @@ python3 scripts/sting/regression.py queue-status --queue batch01
   },
   "ai": {
     "base_url": "https://ai.example.org/v1",
-    "model": "your-model"
+    "model": "gpt-6.3-astra"
   }
 }
 ```
+
+编译和诊断节点使用相同的 AI 配置。各模型共用网关、密钥、提示词、调试规则和报告格式。CI 优先使用所选模型名。旧脚本中的 `codex` 和 `deepseek` 仍分别读取 `ai.model` 和 `ai.deepseek_model`，后者默认为 `deepseek-flash`。
 
 仅在诊断账户准备 `~/.codex/skills/sting-debug/SKILL.md` 和单行密钥文件 `~/.config/sting/api-key`。
 密钥文件应由当前用户拥有，权限为 `600`。若主目录跨服务器共享，使用诊断节点独有的本地文件并在启动 Runner 前设置 `STING_API_KEY_FILE`。
@@ -102,6 +106,7 @@ env -u SUB2API_API_KEY ./run.sh
 
 - `servers` 填写一个或多个在线 Runner 的短主机名，以逗号分隔，例如 `worker-a,worker-b`。留空时使用仓库变量 `STING_SERVERS`。
 - `build_host` 和 `diagnosis_host` 必须来自上述列表。编译默认使用第一台，诊断默认使用编译主机。单机只需填写 `servers`。
+- 在 **Debug AI** 中选择 `gpt-6.3-astra`（默认）、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-5.6-sol` 或 `deepseek-flash`。`ai_slots` 控制诊断并发数。**STING Regression** 同样支持此选项，自动续批沿用首批选择。定时任务通过仓库变量 `STING_NIGHTLY_DEBUG_AI` 填写模型名。
 - 设置 `num=2`、`selection=smallest` 运行最小的两个用例。指定正数 `num` 时，非 PASS 数量不影响后续领取。
 - 设置 `num=0` 读取整个用例清单。仅此模式使用 `stop_after_failures`，默认全局累计 5 个差分失败且自检仍失败的用例后停止领取，已领取的用例继续完成原测和自检。自检通过、超时、未完成或执行环境异常均不计入阈值。设为 `0` 可关闭阈值。
 - **STING Regression** 的 `nightly` 复用上述流程。静态分片模式需在本地配置中补充 `paths.emu`、`paths.nemu` 和对应的 `dut.commit`。定向测试在诊断主机上执行，按需配置 `ci.dramsim3_ini`。
@@ -110,6 +115,12 @@ env -u SUB2API_API_KEY ./run.sh
 
 ```shell
 STING_CI=1 STING_SERVERS="$(hostname -s)" python3 scripts/sting/debug.py ci readiness
+```
+
+需要实际验证模型时，追加 `--probe-ai`。该命令使用临时生成的源码和故障日志执行诊断，消耗模型额度。确认输出包含 `probe passed` 和返回的模型名。将 `STING_DEBUG_AI` 改为上面的任一模型名即可切换。
+
+```shell
+STING_CI=1 STING_SERVERS="$(hostname -s)" STING_DEBUG_AI=deepseek-flash python3 scripts/sting/debug.py ci readiness --probe-ai
 ```
 
 ### 复用源码和编译产物
@@ -151,7 +162,8 @@ python3 scripts/sting/debug.py ci prefill --repository OWNER/XiangShan \
 日志中出现明确的 DiffTest 差异时，测试节点在原仿真槽位立即执行一次 `--no-diff` 自检，沿用相同的 ELF、seed 和执行限制。自检结束后该槽位才领取下一例。诊断阶段复用自检结果，波形重放仍使用原测 EMU。用 `progress --ci` 查看仅 Diff 失败数、自检失败数和停止阈值，在 `ci.log` 中搜索 `[No-Diff]` 查看每例自检进度。
 在结果目录的 `README.md` 查看两次结果，在 `failures/<用例名>/analysis.md` 查看复测日志位置。自检通过不能排除 RTL 问题。
 
-CI 回归和定向测试将每轮结果写入 Runner 本地配置中的 `ci.results`。
+CI 回归和定向测试将每轮结果写入 `ci.results/resultYYYYMMDD-HHMMSS_待测分支_AI模型/`，例如 `result20261217-101228_kunminghu-v3_gpt-6.3-astra/`。
+时间使用 UTC。分支取自 `test_branch`，其中的 `/` 替换为 `-`。指定提交或使用静态分片时，分支位置显示 `sha-` 和提交号前 12 位。
 CI 将各主机的标准输出和错误输出合并到运行目录的 `ci.log`，全量分批回归每批一份。详细报告、源码、日志和波形保留在共享目录。
 在 GitHub Actions 的 **Summary** 查看整体统计和失败用例详情。按 `Case ID` 在共享目录查看对应报告。非数字文件名用匿名编号代替。错误类型是初步分类。修复复测仅统计修复版 EMU 运行原例通过的数量，不计入原测 PASS。
 全部通过显示 `All Passed`，有未通过用例显示 `Issues Found`，达到停止阈值显示 `Threshold Reached`。后两种情况产生警告，正常完成的任务显示成功。`Pending` 表示未执行完的用例数。
@@ -201,7 +213,7 @@ python3 scripts/sting/debug.py run --diagnose-only --run-dir "$RUN_DIR" --reuse-
 
 ### ai_adapter.py 使用方法
 
-接口响应上限为 4 MiB。响应超限、解码失败或传输中断时，按 `ai.retries` 重试，默认重试两次，分别等待 5 秒和 10 秒。可在用例的 `evidence.json` 中查看 `request_trace` 的失败原因和重试记录。
+接口响应上限为 4 MiB。每轮分析分别计算请求重试和格式纠错次数，两者上限均为 `ai.retries`，默认各 2 次，含首次请求共最多 5 次。响应超限、解码失败或传输中断时，默认等待 5 秒和 10 秒后重试。模型输出格式有误时，附带校验错误请求模型纠正。可在用例的 `evidence.json` 中查看请求记录 `request_trace` 和格式校验记录 `protocol_repairs`。
 
 分析过程中，`<结果根目录>/ai-state/*.turns.json` 保存已完成的交互。续跑会重新读取证据，从首个请求内容发生变化或尚未完成的轮次继续。查看 `request_trace` 中的 `resumed_turns` 可确认复用轮数。报告生成后自动清理对应的交互检查点。
 

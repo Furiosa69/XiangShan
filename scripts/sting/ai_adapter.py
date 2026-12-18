@@ -1615,8 +1615,15 @@ def model_response(text):
     action_start = re.match(r'^[^{}#]{1,500}。\s*(?=\{\s*"action"\s*:)', text)
     if action_start:
         text = text[action_start.end():]
-    text = re.sub(r'^(?:我会|我将|我先|接下来我会)[^{}#。！？\n]{1,240}。\s*'
-                  r'(?=(?:```(?:json|markdown)\s*)?(?:# 错误现象\s|\{\s*"action"\s*:))', '', text)
+    # A progress update can span several sentences and run into the first heading.
+    # Never skip an earlier heading, action or fenced block to find a report.
+    progress = re.match(r'^(?:我会|我将|我先|接下来我会)[^{}#]{1,2048}[。！？]\s*'
+                        r'(?=(?:```(?:markdown)?\s*)?# 错误现象\s)', text)
+    if progress and '```' not in progress.group():
+        text = text[progress.end():]
+    else:
+        text = re.sub(r'^(?:我会|我将|我先|接下来我会)[^{}#。！？\n]{1,240}。\s*'
+                      r'(?=(?:```(?:json|markdown)\s*)?\{\s*"action"\s*:)', '', text)
     text = response_text(text)
     if not text.startswith('{'):
         return text
@@ -1628,7 +1635,8 @@ def model_response(text):
     tail = text[end:]
     if not tail or not isinstance(action.get('action'), str):
         return text
-    if tail == '"}' and action['action'] == 'assess':
+    if tail == '"}' and (action['action'] == 'assess' or
+                         (action['action'] == 'read' and 'path' in action and 'reason' in action)):
         return text[:end]
     # Some providers append short fragments such as " smh?", U+2063 or DEL.
     # Keep ambiguous replies intact for the normal strict parser and correction loop.
@@ -2964,7 +2972,8 @@ def diagnose(payload, settings, state_dir, references=()):
                 evidence_cache_sha256=hashlib.sha256(failure_path.read_bytes()).hexdigest(),
                 evidence_assessment=assessment)) from None
 
-        def send_request(body, turn, attempt, completion_limit):
+        def send_request(body, turn, network_retries, format_retries, completion_limit):
+            attempt = network_retries + format_retries + 1
             started = time.monotonic()
             request_settings = dict(settings, request_timeout_seconds=None, timeout_seconds=None)
             request_id = budget.reserve(len(body) + completion_limit + 512)
@@ -2975,10 +2984,10 @@ def diagnose(payload, settings, state_dir, references=()):
                 if details['kind'] == 'invalid_response':
                     reason = re.sub(r'https?://\S+', '[URL]', str(error))
                     details['reason'] = redact(reason, secret).replace('\n', ' ')[:240]
-                if attempt < settings['retries'] and details['retryable']:
-                    details['retry_delay_seconds'] = max(min(5 * 2 ** attempt, 30),
+                if network_retries < settings['retries'] and details['retryable']:
+                    details['retry_delay_seconds'] = max(min(5 * 2 ** network_retries, 30),
                                                          details.get('retry_after_seconds', 0))
-                record_request(dict(turn=turn, attempt=attempt + 1,
+                record_request(dict(turn=turn, attempt=attempt,
                     elapsed_seconds=round(time.monotonic() - started, 3),
                     timeout_seconds=request_settings['request_timeout_seconds'],
                     request_bytes=len(body), outcome='failed', **details))
@@ -2987,11 +2996,11 @@ def diagnose(payload, settings, state_dir, references=()):
                 accounting_total['charged_tokens'] += accounting['charged_tokens']
                 accounting_total['estimated_usd'] = str(Decimal(accounting_total['estimated_usd']) +
                                                          Decimal(accounting['estimated_usd']))
-                if attempt >= settings['retries'] or not details['retryable']:
+                if network_retries >= settings['retries'] or not details['retryable']:
                     fail_request(details)
                 time.sleep(details['retry_delay_seconds'])
                 return None
-            record_request(dict(turn=turn, attempt=attempt + 1,
+            record_request(dict(turn=turn, attempt=attempt,
                 elapsed_seconds=round(time.monotonic() - started, 3),
                 timeout_seconds=request_settings['request_timeout_seconds'],
                 request_bytes=len(body), outcome='received'))
@@ -3032,11 +3041,14 @@ def diagnose(payload, settings, state_dir, references=()):
                 # Persist the last completed turn before starting a potentially long API call.
                 save_turns()
             correction_start = len(messages)
-            for attempt in range(settings['retries'] + 1):
+            # Both limits apply to the whole turn, including corrected prompts.
+            network_retries = format_retries = 0
+            while True:
                 text = None
                 if not prior:
-                    received = send_request(body, turn, attempt, completion_limit)
+                    received = send_request(body, turn, network_retries, format_retries, completion_limit)
                     if received is None:
+                        network_retries += 1
                         continue
                     response, usage = received
                 try:
@@ -3092,9 +3104,9 @@ def diagnose(payload, settings, state_dir, references=()):
                     if prior:
                         checkpoint.unlink(missing_ok=True)
                         raise ValueError('saved AI action failed revalidation') from failure
-                    protocol_repairs.append(dict(turn=turn, attempt=attempt,
+                    protocol_repairs.append(dict(turn=turn, attempt=network_retries + format_retries,
                         error=redact(str(failure), secret)[:240], tool_access_remaining=turn < final_turn))
-                    if attempt >= settings['retries']:
+                    if format_retries >= settings['retries']:
                         save_turns()
                         failure_path = Path(state_dir) / (key + '.failure.json')
                         raw = text.encode()[:16384].decode(errors='ignore') if isinstance(text, str) else ''
@@ -3140,7 +3152,8 @@ def diagnose(payload, settings, state_dir, references=()):
                     if length_limited and limited:
                         completion_limit = min(8192, completion_limit * 2)
                     body = completion_body(settings, messages, completion_limit)
-                    time.sleep(min(2 ** attempt, 4))
+                    time.sleep(min(2 ** format_retries, 4))
+                    format_retries += 1
             turns.append(prior or dict(prompt=prompt_hash, text=text, completion_limit=completion_limit,
                                        corrections=messages[correction_start:]))
             if compare_required and action and action['action'] == 'compare':

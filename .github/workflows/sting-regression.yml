@@ -1,5 +1,5 @@
 name: STING Regression
-run-name: STING - ${{ inputs.mode || 'nightly' }}
+run-name: STING - ${{ inputs.mode || 'nightly' }} - ${{ inputs.debug_ai || vars.STING_NIGHTLY_DEBUG_AI || 'gpt-6.3-astra' }}
 
 on:
   schedule:
@@ -28,6 +28,18 @@ on:
         description: Concurrent waveform replays on the diagnosis host (0 for automatic)
         type: number
         default: 0
+      debug_ai:
+        description: Debug AI
+        type: choice
+        options:
+          - gpt-6.3-astra
+          - gpt-6.2-astra
+          - gpt-6.2-sol
+          - gpt-6.1-sol
+          - gpt-6-astra
+          - gpt-5.6-sol
+          - deepseek-flash
+        default: gpt-6.3-astra
       ai_slots:
         description: Concurrent AI diagnoses (positive integer, 1 for serial)
         type: number
@@ -75,6 +87,7 @@ on:
 
 env:
   STING_CI: '1'
+  STING_DEBUG_AI: ${{ inputs.debug_ai || vars.STING_NIGHTLY_DEBUG_AI || 'gpt-6.3-astra' }}
   STING_AI_SLOTS: ${{ inputs.ai_slots }}
   STING_SERVERS: ${{ inputs.servers || vars.STING_SERVERS }}
   STING_BUILD_HOST: ${{ inputs.build_host }}
@@ -106,6 +119,7 @@ jobs:
       test_branch: kunminghu-v3
       slots: ${{ inputs.slots || 0 }}
       replay_slots: ${{ inputs.replay_slots || 0 }}
+      debug_ai: ${{ inputs.debug_ai || vars.STING_NIGHTLY_DEBUG_AI || 'gpt-6.3-astra' }}
       ai_slots: ${{ github.event_name == 'schedule' && 2 || inputs.ai_slots }}
       selection_seed: ${{ fromJSON(github.run_number) }}
 
@@ -143,6 +157,7 @@ jobs:
           NEMU_PATH: ${{ inputs.nemu_path }}
           NO_DIFF: ${{ inputs.no_diff }}
           SOURCE_COMMIT: ${{ inputs.dut_commit }}
+          STING_DUT_REF: ${{ inputs.test_branch }}
           BACKEND: ${{ inputs.backend == 'default' && 'gsim' || inputs.backend }}
           EMU_THREADS: ${{ inputs.threads }}
           SOURCE_DIR: ${{ github.workspace }}/sting-target-source

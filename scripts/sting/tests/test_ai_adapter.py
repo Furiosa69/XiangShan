@@ -204,6 +204,24 @@ class AdapterTests(unittest.TestCase):
         original = '\u200b{"reason":"保留\u200b正文"}\ufeff'
         self.assertEqual(json.loads(ai_adapter.response_text(original))['reason'], '保留\u200b正文')
 
+    def test_debug_ai_uses_identical_messages_and_independent_caches(self):
+        reference = None
+        for model in regression.DEBUG_AI_MODELS:
+            with self.subTest(model=model):
+                self.settings['model'] = model
+                self.assertFalse(self.diagnose()['cached'])
+                _, payload, secret = self.request.call_args.args
+                self.assertEqual(secret, 'unit-test-secret')
+                body = json.loads(payload)
+                self.assertEqual(body.pop('model'), model)
+                if reference is None:
+                    reference = body
+                self.assertEqual(body, reference)
+        for model in regression.DEBUG_AI_MODELS:
+            self.settings['model'] = model
+            self.assertTrue(self.diagnose()['cached'])
+        self.assertEqual(self.request.call_count, len(regression.DEBUG_AI_MODELS))
+
     def test_changed_evidence_execution_or_artifact_invalidates_cache(self):
         self.diagnose()
         self.payload['group']['evidence'] = 'different failure'
@@ -320,6 +338,32 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(day['usage_missing_requests'], 3)
         self.assertGreater(day['estimated_tokens'], 3 * self.settings['max_completion_tokens'])
         self.assertEqual(self.ledger()['reservations'], {})
+
+    def test_two_gateway_errors_leave_both_format_corrections_available(self):
+        gateway = ai_adapter.urllib.error.HTTPError('https://example.invalid', 502, 'Bad Gateway', {}, None)
+        invalid = dict(choices=[dict(message=dict(content='incomplete report'))])
+        self.request.side_effect = [gateway, gateway, invalid, invalid, self.response]
+        result = self.diagnose()
+        self.assertEqual(result['diagnosis'], DIAGNOSIS)
+        self.assertEqual([r['attempt'] for r in result['request_trace']], [1, 2, 3, 4, 5])
+        self.assertEqual([r['http_status'] for r in result['request_trace'][:2]], [502, 502])
+        self.assertEqual(len(result['protocol_repairs']), 2)
+        self.assertEqual([call.args[0] for call in ai_adapter.time.sleep.call_args_list], [5, 10, 1, 2])
+        bodies = [call.args[1] for call in self.request.call_args_list]
+        self.assertEqual(bodies[:3], [bodies[0]] * 3)
+        self.assertIn('未通过格式校验', json.loads(bodies[3])['messages'][-1]['content'])
+        self.assertEqual(next(iter(self.ledger()['days'].values()))['requests'], 5)
+
+    def test_format_correction_does_not_consume_or_reset_network_retries(self):
+        invalid = dict(choices=[dict(message=dict(content='incomplete report'))])
+        self.request.side_effect = [invalid, TimeoutError(), invalid, TimeoutError(), TimeoutError()]
+        with self.assertRaises(ai_adapter.EvidenceRequestError) as raised:
+            self.diagnose()
+        saved = json.loads(Path(raised.exception.metadata['evidence_cache']).read_text())
+        self.assertEqual(saved['status'], 'request_failed')
+        self.assertEqual(len(saved['protocol_repairs']), 2)
+        self.assertEqual([call.args[0] for call in ai_adapter.time.sleep.call_args_list], [1, 5, 2, 10])
+        self.assertEqual(self.request.call_count, 5)
 
     def test_response_limit_accepts_four_mib_and_retries_one_byte_over(self):
         limit = 4 * 1024 ** 2
@@ -1601,9 +1645,30 @@ b0 inst
         self.assertEqual(result['diagnosis'], DIAGNOSIS)
         self.assertEqual(result['protocol_repairs'], [])
         tool.assert_called_once()
-        for prefix in ['其他前言。', '我先核对。还有疑问。', '我会核对。{"action":"log"}']:
+        for prefix in ['其他前言。', '我会核对。{"action":"log"}', '我先核对。\n# 额外标题\n继续调查。',
+                       '我会核对。\n```text\n示例\n```\n继续调查。']:
             with self.assertRaises(ValueError):
                 ai_adapter.validate_text(ai_adapter.model_response(prefix + DIAGNOSIS))
+
+    def test_multisentence_progress_before_report_keeps_strict_validation(self):
+        prefix = '我会核对提交与异常路径。' + '需要确认 `ROB` 和提交写入属于同一事务。' * 15 + '\n接下来检查源码。'
+        for text in (DIAGNOSIS, '```markdown\n' + DIAGNOSIS + '\n```'):
+            self.assertEqual(ai_adapter.model_response(prefix + text), DIAGNOSIS)
+        for bad in (DIAGNOSIS.replace('# 修改建议', ''), DIAGNOSIS + '\n' + DIAGNOSIS,
+                    DIAGNOSIS.replace('pending_human_review', '')):
+            with self.assertRaises(ValueError):
+                ai_adapter.validate_text(ai_adapter.model_response(prefix + bad))
+        self.response['choices'][0]['message']['content'] = prefix + DIAGNOSIS
+        self.assertEqual(self.diagnose()['diagnosis'], DIAGNOSIS)
+        self.request.assert_called_once()
+
+    def test_read_trailing_wrapper_only_removes_exact_suffix(self):
+        action = json.dumps(dict(action='read', path='src/Alu.scala', line=165, end_line=260,
+                                 reason='核对结果表达式'))
+        self.assertEqual(ai_adapter.model_response(action + '"}'), action)
+        for invalid in [action + '"}' + action, action + '"}extra', action[:-1]]:
+            with self.assertRaises(ValueError):
+                json.loads(ai_adapter.model_response(invalid))
 
     def test_assess_trailing_wrapper_does_not_enable_multiple_actions(self):
         action = '{"action":"assess","links":[]}'

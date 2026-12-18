@@ -87,7 +87,7 @@ def check_resources(config, jobs):
         if not socket_id or not core_id:
             raise RuntimeError('build resource check cannot determine physical CPU topology')
         physical.add((socket_id, core_id))
-    ceiling = min(len(physical), math.floor(capacity * 0.5))
+    ceiling = min(len(physical), math.floor(capacity * 0.9))
     if not 1 <= jobs <= ceiling:
         raise RuntimeError(f'build resource admission refused: compiler_jobs={jobs}, '
                            f'job_ceiling={ceiling}, effective_cpu_capacity={capacity:g}; '
@@ -387,7 +387,10 @@ def run_targeted(arguments):
     if reference is not None:
         config['paths']['nemu'] = str(reference)
 
-    run_id = regression.result_name('target-' + uuid.uuid4().hex[:8])
+    if arguments.ci_results:
+        run_id = ci_result_name(os.environ.get('STING_DUT_REF') or actual_commit, config['ai']['model'])
+    else:
+        run_id = regression.result_name('target-' + uuid.uuid4().hex[:8])
     result_root = Path(config['paths']['results']) / run_id
     result_root.mkdir(parents=True, exist_ok=False)
     if arguments.ci_results and os.environ.get('GITHUB_OUTPUT'):
@@ -2960,6 +2963,7 @@ def check_diagnosis(ai):
     if ai['base_url'].rstrip('/') == 'https://sting-ai.example.invalid/v1':
         raise ValueError('configure ai.base_url locally on the diagnosis runner')
     ai_adapter.load_debug_skill()
+    print(f'[AI] debug_ai={regression.debug_ai()} model={ai["model"]!r}', flush=True)
 
 
 def ci_output(key, value):
@@ -3047,6 +3051,22 @@ def ci_log(stage):
                 stream.flush()
 
 
+def ci_result_name(ref, model):
+    # Keep the complete run name within regression.name's 96-character limit.
+    def component(value, limit):
+        label = re.sub(r'[^A-Za-z0-9_.-]+', '-', value).strip('._-')
+        if not label or len(label) > limit:
+            digest = hashlib.sha256(value.encode()).hexdigest()[:8]
+            label = (label[:limit - 9] or 'ref') + '-' + digest
+        return label
+
+    branch = ref.removeprefix('refs/heads/')
+    if re.fullmatch('[0-9a-fA-F]{40}', ref):
+        branch = 'sha-' + ref[:12].lower()
+    stamp = time.strftime('%Y%m%d-%H%M%S', time.gmtime())
+    return regression.name(f'result{stamp}_{component(branch, 48)}_{component(model, 24)}')
+
+
 def static_ci(action):
     managed = bool(os.environ.get('STING_CI'))
     if action == 'config':
@@ -3065,24 +3085,28 @@ def static_ci(action):
         mode = os.environ['STING_MODE']
         root = os.environ.get('STING_BATCH_ROOT', '')
         index = int(os.environ.get('STING_BATCH_INDEX', '0'))
+        # Static runs use a prebuilt DUT pinned by commit, independent of the workflow branch.
+        run_id = (ci_result_name(config['dut']['commit'], config['ai']['model']) if managed else
+                  f"{mode}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}")
         if mode == 'full':
             if root and managed:
                 root = str(ci_path(root))
             if not root:
                 if index != 0:
                     raise ValueError('new full regression must start at batch 0')
-                root = str(regression.prepare_batches(config, 'full-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']))
+                root = str(regression.prepare_batches(config, run_id))
             root_path, state, directory, frozen = regression.current_batch(
                 root, index, config['paths']['results'], ci=managed)
             if frozen['servers'] != config['servers']:
                 raise ValueError('server configuration changed since full planning')
+            if managed and frozen['ai']['model'] != config['ai']['model']:
+                raise ValueError('AI model changed since full planning')
             ci_output('root', root_path.name if managed else str(root_path))
             ci_output('index', index)
             ci_output('next_index', index + 1 if index + 1 < len(state['batches']) else '')
         else:
             if root or index:
                 raise ValueError('batch continuation applies only to full mode')
-            run_id = f"{mode}-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
             directory = regression.plan(regression.preset(config, mode, selected_hosts=managed), run_id)
             ci_output('root', '')
             ci_output('index', '0')
@@ -3139,7 +3163,8 @@ def static_ci(action):
                 mode='full', batch_root=root.name if managed else root, batch_index=next_index,
                 servers=os.environ.get('STING_SERVERS', ''), build_host=os.environ.get('STING_BUILD_HOST', ''),
                 diagnosis_host=os.environ.get('STING_DIAGNOSIS_HOST', ''), slots=slots, replay_slots=replay_slots,
-                ai_slots=ai_slots, framework_ref=os.environ.get('STING_FRAMEWORK_REF', os.environ['GITHUB_SHA'])))
+                debug_ai=regression.debug_ai(), ai_slots=ai_slots,
+                framework_ref=os.environ.get('STING_FRAMEWORK_REF', os.environ['GITHUB_SHA'])))
             subprocess.run(['gh', 'api', '--method', 'POST',
                             f'repos/{os.environ["GITHUB_REPOSITORY"]}/actions/workflows/sting-regression.yml/dispatches',
                             '--input', '-'], input=json.dumps(payload), text=True, check=True)
@@ -3225,7 +3250,9 @@ def configure():
     # GitHub-hosted planning must not depend on any local config or filesystem paths.
     settings = routes()
     public = regression.load(DEPLOYMENT)['ci']
-    identifier = regression.result_name('ci-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT'])
+    ref = os.environ.get('STING_DUT_REF') or os.environ.get('GITHUB_REF_NAME') or 'kunminghu-v3'
+    model = regression.debug_ai()
+    identifier = ci_result_name(ref, {'codex': 'gpt-6.3-astra', 'deepseek': 'deepseek-flash'}.get(model, model))
     for key in ('build_labels', 'diagnosis_labels'):
         ci_output(key, settings[key])
     if 'STING_DUT_REF' in os.environ:
@@ -3238,7 +3265,8 @@ def configure():
 
 def readiness(arguments):
     settings = deployment()
-    check_diagnosis(regression.runner_config(DEPLOYMENT)['ai'])
+    ai = regression.load_config(DEPLOYMENT, ci_results=True)['ai']
+    check_diagnosis(ai)
     corpus = Path(settings['corpus'])
     if not (corpus / 'filelist.txt').is_file():
         raise ValueError('diagnosis runner cannot access the corpus/filelist.txt')
@@ -3246,6 +3274,33 @@ def readiness(arguments):
     results.mkdir(parents=True, exist_ok=True)
     if not os.access(results, os.W_OK):
         raise ValueError('diagnosis runner cannot write the shared result directory')
+    if getattr(arguments, 'probe_ai', False):
+        probe_ai(ai)
+
+
+def probe_ai(ai):
+    """Exercise the real adapter with isolated source roots and a fresh diagnosis cache."""
+    with tempfile.TemporaryDirectory(prefix='sting-probe-') as directory:
+        root = Path(directory).resolve()
+        source = root / 'src/Adder.scala'
+        source.parent.mkdir()
+        source.write_text('object Adder { def add(a: Int, b: Int): Int = a - b }\n')
+        manifest = root / 'sources.json'
+        regression.write_json(manifest, dict(sources={str(source): regression.digest(source)}))
+        config = dict(ai=ai, dut=dict(config='Synthetic', commit='0' * 40), paths=dict(results=str(root)),
+                      replay=dict(enabled=True), external_emu=dict(enabled=True, source_checkout=str(source.parent)))
+        group = dict(fingerprint='synthetic-adder', members=['synthetic'], category='unknown',
+                     evidence='Synthetic unit test failed: Adder.add(5, 2) returned 3, expected 7. No waveform recorded.',
+                     replay=dict(status='logs_only', source_manifest=str(manifest),
+                                 source_manifest_sha256=regression.digest(manifest)))
+        result, = regression.analyze_groups(root, config, [group], [str(source)], ai_slots=1)
+        if result.get('error'):
+            raise RuntimeError(result['error'])
+        metadata = json.loads(result['adapter_metadata'])
+        if metadata['cached'] or metadata['model'] != ai['model']:
+            raise RuntimeError('AI probe did not receive a fresh diagnosis for the selected model')
+        print(f'[AI] probe passed, returned_model={metadata["returned_model"]!r}, '
+              f'elapsed={result["analysis_elapsed_seconds"]}s')
 
 
 def runtime_config(settings, root, commit, arguments):
@@ -3984,6 +4039,10 @@ def diagnose_ci(arguments):
     directory = run_directory(root)
     config = regression.load(root / 'config.json')
     load_profile(root / 'profile.json', config, config['simulation']['backend'])
+    if os.environ.get('STING_CI'):
+        local = regression.runner_config(DEPLOYMENT)['ai']
+        if any(config['ai'][key] != local[key] for key in ('base_url', 'model')):
+            raise ValueError('AI gateway or model differs between build and diagnosis runners')
     if not regression.diagnosis_key(config['ai']):
         raise ValueError('diagnosis runner is missing the configured API key')
     ai_adapter.load_debug_skill()
@@ -4270,7 +4329,8 @@ def ci_arguments(parser):
         if action in ('config', 'configure'):
             # Reject invalid dispatch inputs before compiling or running cases.
             regression.add_ai_slots_argument(command)
-    commands.add_parser('readiness')
+    commands.add_parser('readiness').add_argument(
+        '--probe-ai', action='store_true', help='run a live AI diagnosis on a synthetic failure')
     prefill_parser = commands.add_parser('prefill', help='seed the shared cache offline using pinned DUT submodules')
     prefill_parser.add_argument('--repository', required=True, help='GitHub owner/repository of the CI workflow')
     prefill_parser.add_argument('--source', type=Path, required=True, help='local checkout or downloaded packs')
@@ -4320,6 +4380,8 @@ def ci_command(arguments):
             return 1
         return 0
     action = arguments.ci_action
+    if action in ('config', 'configure'):
+        regression.debug_ai()
     if os.environ.get('STING_CI') and action not in ('configure', 'config'):
         if action not in ('run', 'worker'):
             role = 'build_labels' if action == 'build' else 'diagnosis_labels'

@@ -80,6 +80,55 @@ class CIPipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unsupported runner setting'):
                 debug.deployment()
 
+    def test_debug_ai_selects_only_the_model_in_frozen_config(self):
+        local = self.root / 'local.json'
+        settings = dict(ci=dict(results=str(self.root), corpus='/corpus'),
+                        ai=dict(base_url='https://ai.example/v1', model='existing-codex'))
+        regression.write_json(local, settings)
+        with patch.dict(os.environ, dict(STING_CI='1', STING_CI_CONFIG=str(local)), clear=True):
+            original = self.config()
+            self.assertEqual(original['ai']['model'], 'existing-codex')
+            os.environ['STING_DEBUG_AI'] = 'deepseek'
+            expected = copy.deepcopy(original)
+            expected['ai']['model'] = 'deepseek-flash'
+            self.assertEqual(self.config(), expected)
+            settings['ai']['deepseek_model'] = 'local-deepseek'
+            regression.write_json(local, settings)
+            expected['ai']['model'] = 'local-deepseek'
+            self.assertEqual(self.config(), expected)
+            for model in regression.DEBUG_AI_MODELS:
+                with self.subTest(model=model):
+                    os.environ['STING_DEBUG_AI'] = model
+                    expected['ai']['model'] = model
+                    self.assertEqual(self.config(), expected)
+            os.environ['STING_DEBUG_AI'] = 'codex'
+            self.assertEqual(self.config(), original)
+            os.environ['STING_DEBUG_AI'] = 'gpt-image-2'
+            for action in ['config', 'configure']:
+                with self.assertRaisesRegex(ValueError, 'STING_DEBUG_AI'):
+                    debug.ci_command(argparse.Namespace(ci_action=action))
+            with self.assertRaisesRegex(ValueError, 'STING_DEBUG_AI'):
+                self.config()
+
+    def test_probe_is_opt_in_and_rejects_failed_or_cached_results(self):
+        (self.root / 'filelist.txt').touch()
+        self.settings['corpus'] = str(self.root)
+        with patch.object(debug, 'deployment', return_value=self.settings), patch.object(debug, 'check_diagnosis'), \
+                patch.object(regression, 'analyze_groups') as analyze, patch.dict(os.environ, {}, clear=True):
+            debug.readiness(argparse.Namespace(probe_ai=False))
+            analyze.assert_not_called()
+            analyze.return_value = [dict(error='model_not_found')]
+            with self.assertRaisesRegex(RuntimeError, 'model_not_found'):
+                debug.readiness(argparse.Namespace(probe_ai=True))
+            root, config, groups, sources = analyze.call_args.args
+            self.assertFalse(root.exists())
+            self.assertTrue(Path(sources[0]).is_relative_to(root))
+            self.assertEqual(config['paths']['results'], str(root))
+            self.assertEqual(groups[0]['fingerprint'], 'synthetic-adder')
+            analyze.return_value = [dict(adapter_metadata='{"cached":true}')]
+            with self.assertRaisesRegex(RuntimeError, 'fresh diagnosis'):
+                debug.readiness(argparse.Namespace(probe_ai=True))
+
     def test_diagnosis_only_key_and_permissions(self):
         key = self.root / 'api-key'
         key.write_text('unit-test-value\n')
@@ -124,6 +173,17 @@ class CIPipelineTests(unittest.TestCase):
             self.assertEqual(diagnose.call_args.kwargs['replay_slots'], 12)
             self.assertEqual(diagnose.call_args.kwargs['ai_slots'], 3)
             self.assertEqual([call.args[2] for call in load.call_args_list], ['gsim', 'gsim'])
+
+    def test_diagnosis_rejects_a_different_runner_model_before_using_key(self):
+        config = self.config()
+        regression.write_json(self.root / 'config.json', config)
+        local = dict(ai=dict(config['ai'], model='other-model'))
+        with patch.dict(os.environ, STING_CI='1'), patch.object(debug, 'bind_sources'), \
+                patch.object(debug, 'load_profile'), patch.object(regression, 'runner_config', return_value=local), \
+                patch.object(regression, 'diagnosis_key') as key:
+            with self.assertRaisesRegex(ValueError, 'gateway or model'):
+                debug.diagnose_ci(argparse.Namespace(root=str(self.root)))
+        key.assert_not_called()
 
     def test_runtime_uses_clean_config_shared_artifacts_and_global_budget(self):
         config = self.config()
@@ -171,9 +231,26 @@ class CIPipelineTests(unittest.TestCase):
                                              STING_SERVERS='node-a', STING_CI='1'), clear=True):
             debug.configure()
         values = dict(call.args for call in output.call_args_list)
-        self.assertRegex(values['run_dir'], r'^result\d{8}-\d{6}-ci-123-2$')
+        self.assertRegex(values['run_dir'], r'^result\d{8}-\d{6}_kunminghu-v3_gpt-6\.3-astra$')
         self.assertNotIn('root', values)
         self.assertEqual(values['matrix']['include'], [dict(server='node-a', labels=['self-hosted', 'epyc', 'node-a'])])
+
+    def test_ci_result_name_uses_dut_branch_and_requested_model(self):
+        env = dict(GITHUB_REF_NAME='workflow-branch', STING_DUT_REF='refs/heads/feature/ptw',
+                   STING_SERVERS='node-a', GITHUB_REPOSITORY='me/xs')
+        for model in regression.DEBUG_AI_MODELS:
+            with self.subTest(model=model), patch.dict(os.environ, dict(env, STING_DEBUG_AI=model), clear=True), \
+                    patch.object(debug, 'ci_output') as output, patch.object(debug, 'resolve_ref', return_value='a' * 40), \
+                    patch.object(debug.time, 'strftime', return_value='20261217-101228'):
+                debug.configure()
+                values = dict(call.args for call in output.call_args_list)
+                self.assertEqual(values['run_dir'], f'result20261217-101228_feature-ptw_{model}')
+        self.assertTrue(debug.ci_result_name('F' * 40, 'deepseek-flash').endswith('_sha-ffffffffffff_deepseek-flash'))
+        for ref in ('feature/' + 'x' * 100, '../../', '分支', 'branch+1'):
+            name = debug.ci_result_name(ref, 'gpt-6-astra')
+            self.assertLessEqual(len(name), 96)
+            self.assertNotIn('/', name)
+            self.assertTrue(name.endswith('_gpt-6-astra'))
 
     def test_runner_preflight_log_and_summary_are_local(self):
         config = self.root / 'local.json'
@@ -215,9 +292,11 @@ class CIPipelineTests(unittest.TestCase):
         local = self.root / 'local.json'
         regression.write_json(local, dict(ci=dict(results=str(self.root), corpus='/corpus')))
         env = dict(STING_CI='1', STING_CI_CONFIG=str(local), STING_SERVERS='node-b,node-a',
-                   STING_DIAGNOSIS_HOST='node-a', STING_MODE='pilot20', GITHUB_RUN_ID='10',
+                   STING_DIAGNOSIS_HOST='node-a', STING_MODE='pilot20', STING_DEBUG_AI='gpt-6.2-sol',
+                   GITHUB_RUN_ID='10',
                    GITHUB_RUN_ATTEMPT='1', GITHUB_OUTPUT=str(self.root / 'outputs'))
         def plan(config, run_id):
+            self.assertEqual(config['ai']['model'], 'gpt-6.2-sol')
             self.assertEqual([s['name'] for s in config['servers']], ['node-b', 'node-a'])
             directory = self.root / run_id
             directory.mkdir()
@@ -231,13 +310,14 @@ class CIPipelineTests(unittest.TestCase):
                 patch.object(debug.socket, 'gethostname', return_value='node-a.domain'):
             debug.ci_command(argparse.Namespace(ci_action='plan'))
         values = dict(line.split('=', 1) for line in (self.root / 'outputs').read_text().splitlines())
-        self.assertEqual(values['run_dir'], 'pilot20-10-1')
+        self.assertRegex(values['run_dir'], r'^result\d{8}-\d{6}_sha-[0-9a-f]{12}_gpt-6\.2-sol$')
         self.assertNotIn(str(self.root), values['matrix'])
         self.assertTrue(all(row['run_dir'] == values['run_dir'] for row in json.loads(values['matrix'])['include']))
 
     def test_batch_continuation_keeps_roles_without_absolute_paths(self):
         env = dict(STING_CI='1', STING_SERVERS='node-a,node-b', STING_BUILD_HOST='node-b',
-                   STING_DIAGNOSIS_HOST='node-a', STING_BATCH_ROOT='full-1', STING_BATCH_INDEX='1',
+                   STING_DIAGNOSIS_HOST='node-a', STING_DEBUG_AI='gpt-6-astra',
+                   STING_BATCH_ROOT='full-1', STING_BATCH_INDEX='1',
                    STING_RUN_DIR='full-1/batch-00001', STING_NEXT_INDEX='2', GITHUB_REF_NAME='test',
                    GITHUB_SHA='a' * 40, GITHUB_REPOSITORY='owner/test')
         with patch.dict(os.environ, env, clear=True), patch.object(debug, 'ci_path', side_effect=lambda p: self.root / p), \
@@ -248,7 +328,7 @@ class CIPipelineTests(unittest.TestCase):
             self.assertEqual(debug.static_ci('finalize'), 0)
         inputs = json.loads(dispatch.call_args.kwargs['input'])['inputs']
         self.assertEqual(inputs['batch_root'], 'full-1')
-        for field in ('servers', 'build_host', 'diagnosis_host'):
+        for field in ('servers', 'build_host', 'diagnosis_host', 'debug_ai'):
             self.assertEqual(inputs[field], env['STING_' + field.upper()])
 
     def test_ci_pipeline_merges_output_and_preserves_failure(self):
@@ -377,7 +457,7 @@ class CIPipelineTests(unittest.TestCase):
                 self.assertEqual(command.call_count, count)
 
     def test_ci_progress_includes_live_batch_and_completed_batches(self):
-        root = self.root / 'full-123-1'
+        root = self.root / debug.ci_result_name('a' * 40, 'gpt-6.2-astra')
         first, second = root / 'batch-00000', root / 'batch-00001'
         for directory in (first, second):
             directory.mkdir(parents=True)
@@ -876,6 +956,16 @@ class CIPipelineTests(unittest.TestCase):
         self.assertIn('--backend "$BACKEND"', workflow)
         scheduler = (debug.ROOT / '.github/workflows/sting-regression.yml').read_text()
         self.assertIn('STING_NIGHTLY_BACKEND', scheduler)
+        self.assertIn("debug_ai: ${{ inputs.debug_ai || vars.STING_NIGHTLY_DEBUG_AI || 'gpt-6.3-astra' }}", scheduler)
+        self.assertIn('debug_ai:\n        type: string\n        default: gpt-6.3-astra', hosted)
+        self.assertEqual(len(set(regression.DEBUG_AI_MODELS)), 7)
+        for text in (workflow, scheduler):
+            field = text.split('      debug_ai:\n', 1)[1].split('      ai_slots:', 1)[0]
+            self.assertIn('type: choice', field)
+            self.assertIn('default: gpt-6.3-astra', field)
+            options = [line.strip()[2:] for line in field.splitlines() if line.strip().startswith('- ')]
+            self.assertEqual(tuple(options), regression.DEBUG_AI_MODELS)
+            self.assertIn('STING_DEBUG_AI: ${{ inputs.debug_ai', text)
         self.assertIn('--ai-slots "$STING_AI_SLOTS"', runners)
         self.assertIn('--ai-slots "$STING_AI_SLOTS"', hosted)
         for text in (workflow, scheduler):
@@ -883,6 +973,7 @@ class CIPipelineTests(unittest.TestCase):
         self.assertIn("vars.STING_NIGHTLY_ENABLED == 'true'", scheduler)
         self.assertIn('uses: ./.github/workflows/sting-debug.yml', scheduler)
         self.assertIn('debug.py targeted', scheduler)
+        self.assertIn('STING_DUT_REF: ${{ inputs.test_branch }}', scheduler)
         for text, stages in [(workflow, ('readiness', 'build', 'worker', 'diagnose', 'publish')),
                              (scheduler, ('plan', 'run', 'finalize', 'targeted'))]:
             self.assertIn('shell: bash', text)
@@ -934,13 +1025,13 @@ class CIPipelineTests(unittest.TestCase):
     def framework_env(self, job='readiness'):
         config = self.root / 'runner.json'
         regression.write_json(config, dict(ci=dict(results=str(self.root))))
-        self.run_dir = self.root / 'result20261217-024252-ci-42-1'
+        self.run_dir = self.root / debug.ci_result_name('kunminghu-v3', 'gpt-6.3-astra')
         self.seed = self.root / 'seed/XiangShan-CI'
         (self.seed / 'scripts/sting').mkdir(parents=True)
         pin = self.commit(self.seed, 'scripts/sting/debug.py', 'pinned')
         self.commit(self.seed, 'scripts/sting/debug.py', 'newer')
         (self.seed / 'scripts/sting/debug.py').write_text('dirty')
-        return dict(os.environ, GITHUB_JOB=job, GITHUB_SHA=pin, GITHUB_REPOSITORY='example/ci',
+        return dict(os.environ, GITHUB_JOB=job, GITHUB_RUN_ID='42', GITHUB_SHA=pin, GITHUB_REPOSITORY='example/ci',
                     STING_SOURCE_SEED=str(self.seed.parent), RUNNER_TEMP=str(self.root),
                     STING_CI_CONFIG=str(config), STING_RUN_DIR=self.run_dir.name,
                     GITHUB_OUTPUT=str(self.root / 'outputs'), GIT_ALLOW_PROTOCOL='file',
@@ -970,6 +1061,19 @@ class CIPipelineTests(unittest.TestCase):
         with patch.object(sys, 'stdout', new_callable=io.StringIO) as out:
             self.assertEqual(regression.ci_progress(self.run_dir), 0)
             self.assertIn('CI 脚本准备', out.getvalue())
+
+    def test_framework_refuses_a_different_run_in_the_same_directory(self):
+        env = self.framework_env()
+        self.assertEqual(self.run_framework(env).returncode, 0)
+        log = self.run_dir / 'ci.log'
+        initial = log.read_bytes()
+        run = self.run_framework(dict(env, GITHUB_RUN_ID='43'))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('different run', run.stderr)
+        self.assertEqual(log.read_bytes(), initial)
+        run = self.run_framework(dict(env, STING_RUN_DIR='result20261217-101228_../foo_deepseek-flash'))
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn('Invalid STING results directory', run.stderr)
 
     def test_framework_remote_retry_and_failure_preserve_first_error(self):
         env = self.framework_env('build')
@@ -1175,7 +1279,10 @@ riscv64-xs-ref_defconfig:
             self.assertFalse(first['cache_hit'])
             args.num, args.selection, args.slots = 2, 'smallest', 3
             with patch.object(debug, 'checkout_tree', side_effect=AssertionError('unexpected checkout')):
-                self.assertTrue(run(2)['cache_hit'])
+                with patch.dict(os.environ, STING_DEBUG_AI='deepseek-flash'):
+                    self.assertTrue(run(2)['cache_hit'])
+                    model = regression.load(Path(args.root) / 'config.json')['ai']['model']
+                    self.assertEqual(model, 'deepseek-flash')
                 args.dut_sha = self.commit(dut, 'README.md', 'documentation')
                 third = run(3)
             self.assertEqual(third['dut_commit'], xs)

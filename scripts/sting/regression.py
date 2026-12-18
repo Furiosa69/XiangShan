@@ -696,17 +696,29 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+DEBUG_AI_MODELS = (
+    'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-sol',
+    'gpt-6-astra', 'gpt-5.6-sol', 'deepseek-flash',
+)
+
+
+def debug_ai():
+    choice = os.environ.get('STING_DEBUG_AI', 'codex')
+    if choice not in DEBUG_AI_MODELS and choice not in ('codex', 'deepseek'):
+        raise ValueError('unsupported STING_DEBUG_AI, choose one of ' + ', '.join(DEBUG_AI_MODELS))
+    return choice
+
+
 def runner_config(path):
     """Only self-hosted stages load machine-specific overrides. Never load key material here."""
     config = load(path)
     local = Path(os.environ.get('STING_CI_CONFIG', '~/.config/sting/config.json')).expanduser()
-    if not local.exists() and not (os.environ.get('STING_CI_CONFIG') or os.environ.get('STING_CI')):
-        return config
-    overrides = load(local)
+    required = os.environ.get('STING_CI_CONFIG') or os.environ.get('STING_CI')
+    overrides = load(local) if required or local.exists() else {}
     fields = {
         'ci': {'corpus', 'results', 'scratch', 'compiler_jobs', 'dramsim3_ini'},
         'paths': {'emu', 'nemu'},
-        'ai': {'base_url', 'model'},
+        'ai': {'base_url', 'model', 'deepseek_model'},
         'dut': {'commit', 'config'},
         'batch': {'calibration_summary', 'seconds_per_case', 'instructions_per_slot_second'},
         'deployment': {'pilot100_accepted'},
@@ -717,6 +729,11 @@ def runner_config(path):
         if not isinstance(values, dict) or set(values) - fields[section]:
             raise ValueError(f'unsupported runner setting in {section}')
         config[section].update(values)
+    # Explicit model IDs take precedence over the two legacy runner aliases.
+    ai = config['ai']
+    aliases = {'codex': ai['model'], 'deepseek': ai.pop('deepseek_model', 'deepseek-flash')}
+    choice = debug_ai()
+    ai['model'] = aliases.get(choice, choice)
     if os.environ.get('STING_CI'):
         for key in ('corpus', 'results'):
             if not Path(overrides.get('ci', {}).get(key, '')).is_absolute():
@@ -3268,7 +3285,7 @@ def show_progress(arguments):
     directory = arguments.run_dir
     if arguments.ci:
         root = Path(load_config(debug.DEPLOYMENT, ci_results=True)['paths']['results'])
-        logs = list(root.glob('*/ci.log')) + list(root.glob('full-*/batch-*/ci.log'))
+        logs = list(root.glob('*/ci.log')) + list(root.glob('*/batch-*/ci.log'))
         if not logs:
             print(f'等待 CI 生成运行日志  {root}')
             return 0

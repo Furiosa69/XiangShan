@@ -1,6 +1,6 @@
 name: STING Build Test and Debug
 
-run-name: STING - ${{ inputs.test_branch || 'kunminghu-v3' }} - ${{ inputs.xs_config || 'DefaultConfig' }}
+run-name: STING - ${{ inputs.test_branch || 'kunminghu-v3' }} - ${{ inputs.xs_config || 'DefaultConfig' }} - ${{ inputs.debug_ai || 'gpt-6.3-astra' }}
 
 on:
   workflow_dispatch:
@@ -47,6 +47,18 @@ on:
         description: Concurrent waveform replays on the diagnosis host (0 for automatic)
         type: number
         default: 0
+      debug_ai:
+        description: Debug AI
+        type: choice
+        options:
+          - gpt-6.3-astra
+          - gpt-6.2-astra
+          - gpt-6.2-sol
+          - gpt-6.1-sol
+          - gpt-6-astra
+          - gpt-5.6-sol
+          - deepseek-flash
+        default: gpt-6.3-astra
       ai_slots:
         description: Concurrent AI diagnoses (positive integer, 1 for serial)
         type: number
@@ -99,6 +111,9 @@ on:
       replay_slots:
         type: number
         default: 0
+      debug_ai:
+        type: string
+        default: gpt-6.3-astra
       ai_slots:
         type: number
         default: 2
@@ -114,6 +129,7 @@ on:
 
 env:
   STING_CI: '1'
+  STING_DEBUG_AI: ${{ inputs.debug_ai || 'gpt-6.3-astra' }}
   STING_AI_SLOTS: ${{ inputs.ai_slots }}
   STING_SERVERS: ${{ inputs.servers || vars.STING_SERVERS }}
   STING_BUILD_HOST: ${{ inputs.build_host }}
@@ -173,12 +189,20 @@ jobs:
           config = Path(env.get('STING_CI_CONFIG', '~/.config/sting/config.json')).expanduser()
           results = Path(json.loads(config.read_text())['ci']['results'])
           run, sha, job = env['STING_RUN_DIR'], env['GITHUB_SHA'], env['GITHUB_JOB']
-          if not results.is_absolute() or not re.fullmatch(r'result\d{8}-\d{6}-ci-\d+-\d+', run):
+          if not results.is_absolute() or not re.fullmatch(r'result\d{8}-\d{6}_[A-Za-z0-9_.-]{1,48}_[A-Za-z0-9_.-]{1,24}', run):
               sys.exit('Invalid STING results directory or run identifier')
           directory = results.resolve() / run
           if directory.is_symlink() or not re.fullmatch('[0-9a-f]{40}', sha):
               sys.exit('Invalid STING run path or workflow commit')
-          directory.mkdir(parents=True, exist_ok=True)
+          # Different jobs in a run share one directory. Never append to a different run's results.
+          owner = directory / '.github-run-id'
+          try:
+              directory.mkdir(parents=True)
+          except FileExistsError:
+              if owner.is_symlink() or not owner.is_file() or owner.read_text().strip() != env['GITHUB_RUN_ID']:
+                  sys.exit('STING result directory already belongs to a different run')
+          else:
+              owner.write_text(env['GITHUB_RUN_ID'] + '\n')
 
           def log(message):
               # Workers can overlap with other workers writing ci.log on NFS.
