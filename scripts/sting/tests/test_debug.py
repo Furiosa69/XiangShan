@@ -106,7 +106,7 @@ class DebugEntryTests(unittest.TestCase):
         self.assertEqual(config['replay']['mode'], 'window')
         self.assertNotIn('max_workers', config['replay'])
         self.assertNotIn('max_workers', config['resources'])
-        self.assertEqual(config['queue']['stop_after_failures'], 3)
+        self.assertEqual(config['queue']['stop_after_failures'], 0)
         self.assertTrue(config['ai']['enabled'])
         self.assertTrue(config['ai']['auto_diagnose'])
 
@@ -232,6 +232,13 @@ class DebugEntryTests(unittest.TestCase):
         debug.check_resources(self.config, 8)
         self.assertEqual(self.config['resources'], original)
 
+    def test_parallel_models_require_two_memory_budgets_and_two_jobs(self):
+        self.build_resource_mocks(available_gib=320)
+        self.assertTrue(debug.check_resources(self.config, 8))
+        self.assertFalse(debug.check_resources(self.config, 1))
+        self.config['resources']['memory_reserve_gib'] = 65
+        self.assertFalse(debug.check_resources(self.config, 8))
+
     def test_build_respects_cpu_quota(self):
         self.build_resource_mocks(quota='400000 100000')
         with self.assertRaisesRegex(RuntimeError, 'job_ceiling=2'):
@@ -321,13 +328,20 @@ class DebugEntryTests(unittest.TestCase):
                 debug.run(self.arguments())
             dispatch.assert_not_called()
 
-    def test_failure_threshold_is_frozen_without_rebuilding(self):
+    def test_failure_threshold_applies_only_to_unbounded_runs(self):
         with patch.object(debug, 'load_profile'), \
                 patch.object(regression, 'dispatch_queue', return_value=1) as dispatch:
             debug.run(self.arguments(num=200000, stop_after_failures=5))
         config = regression.load(dispatch.call_args.args[0].config)
-        self.assertEqual(config['queue']['stop_after_failures'], 5)
+        self.assertEqual(config['queue']['stop_after_failures'], 0)
         self.assertEqual(dispatch.call_args.args[0].total, 200000)
+        with patch.object(debug, 'load_profile'), \
+                patch.object(regression, 'dispatch_queue', return_value=1) as dispatch:
+            debug.run(self.arguments(num=0, stop_after_failures=5))
+        config = regression.load(dispatch.call_args.args[0].config)
+        self.assertEqual(config['queue']['stop_after_failures'], 5)
+        self.assertEqual(dispatch.call_args.args[0].total, 0)
+        self.assertEqual(debug.replay_settings(config)['max_cases'], 1000)
 
     def test_interruption_keeps_run_pointer_for_later_diagnosis(self):
         def interrupt(arguments):

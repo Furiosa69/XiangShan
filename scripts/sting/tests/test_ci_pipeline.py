@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -132,7 +133,7 @@ class CIPipelineTests(unittest.TestCase):
         self.assertNotIn('fault_injection', config)
         self.assertEqual(config['dut']['commit'], 'a' * 40)
         self.assertEqual(config['execution']['selection_seed'], 42)
-        self.assertEqual(config['queue']['stop_after_failures'], 5)
+        self.assertEqual(config['queue']['stop_after_failures'], 0)
         self.assertTrue(config['queue']['archive_failure_logs'])
         self.assertTrue(config['execution']['crosscheck_diff'])
         self.assertFalse(config['ai']['auto_diagnose'])
@@ -144,6 +145,15 @@ class CIPipelineTests(unittest.TestCase):
         self.assertTrue(all('slots' not in host for host in config['servers']))
         self.assertEqual(config['replay']['max_cases'], 10)
         self.assertEqual(config['servers'], self.settings['servers'])
+
+    def test_only_unbounded_ci_enables_failure_limit(self):
+        for num, threshold, effective in [(200, 5, 0), (0, 5, 5), (0, 0, 0)]:
+            self.arguments.num = num
+            self.arguments.stop_after_failures = threshold
+            config = self.config()
+            self.assertEqual(config['execution']['limit'], num)
+            self.assertEqual(config['queue']['stop_after_failures'], effective)
+            self.assertEqual(debug.replay_settings(config)['max_cases'], num or 1000)
 
     def test_dated_ci_uses_same_public_layout_and_hides_build_files(self):
         public = self.root / 'result20261211-123456-ci-123-1'
@@ -231,7 +241,8 @@ class CIPipelineTests(unittest.TestCase):
                    STING_RUN_DIR='full-1/batch-00001', STING_NEXT_INDEX='2', GITHUB_REF_NAME='test',
                    GITHUB_SHA='a' * 40, GITHUB_REPOSITORY='owner/test')
         with patch.dict(os.environ, env, clear=True), patch.object(debug, 'ci_path', side_effect=lambda p: self.root / p), \
-                patch.object(regression, 'summarize', return_value=dict(ok=True, total=1, passed=1, failed=0)), \
+                patch.object(regression, 'summarize', return_value=dict(ok=True, total=1, passed=1, failed=0,
+                    missing=0, errors=[], infrastructure_errors=0, input_errors=0)), \
                 patch.object(regression, 'diagnose', return_value=0), patch.object(regression, 'aggregate_batches'), \
                 patch.object(debug.subprocess, 'run') as dispatch:
             self.assertEqual(debug.static_ci('finalize'), 0)
@@ -482,19 +493,25 @@ class CIPipelineTests(unittest.TestCase):
             case.mkdir(parents=True)
             facts = dict(run=self.root.name, execution=record, analysis_scope='case', ai_generated=True,
                          ci_hint=debug.ci_hint('# 其它信息\nCI_HINT=' + hint), classification_confirmed=index == 2,
-                         waveform_status='captured', repair=repair, no_diff=dict(status='pass'))
+                         waveform_status='captured', repair=repair,
+                         no_diff=dict(status=['pass', 'failed', 'failed', 'unavailable', 'timeout'][index]))
             regression.write_json(case / 'evidence.json', dict(case_facts=facts))
         summary = self.root / 'summary'
         batch = dict(total=100, passed=95, failed=5, case_metrics=records)
         with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
             self.assertEqual(debug.count_summary(self.root, 'success', batch=batch), 'issues')
         text = summary.read_text()
-        self.assertIn('| 100 | 95 | 5 | 1 | 1 | 1 | 1 | 1 | 5/5 | 5/5 | 1/5 | 1/5 |', text)
-        self.assertIn('| 0000000 | 疑似 STING | 清除当前代码页 PTE 的 U 位后疑似缺少翻译同步 | ✅ | ✅ | ⏳ | ➖ | ➖ |', text)
-        self.assertIn('| 0000001 | 疑似 RTL 错误 | 运算结果差异 | ✅ | ✅ | ⏳ | ✅ | ✅ |', text)
-        self.assertIn('| 0000002 | NEMU 问题 | 参考模型或配置差异 | ✅ | ✅ | ✅ | ❌ | ➖ |', text)
-        self.assertIn('| 0000003 | 待确认 | 原因待确认 | ✅ | ✅ | ⏳ | ✅ | ❌ |', text)
-        self.assertIn('| 0000004 | 环境错误 | 运行资源或依赖异常 | ✅ | ✅ | ⏳ | ✅ | ➖ |', text)
+        self.assertIn('| 100 | 95 | 1 | 2 | 2 | 5/5 | 5/5 | 1/5 |', text)
+        overall = text.partition('### 2. Failure Details')[0]
+        for removed in ('RTL 错误', '疑似 STING', 'NEMU 问题', '环境错误'):
+            self.assertNotIn(removed, overall)
+        self.assertIn('仅 Diff 失败', overall)
+        self.assertIn('FAIL（自检失败）', overall)
+        self.assertIn('| 0000000 | 疑似 STING | 清除当前代码页 PTE 的 U 位后疑似缺少翻译同步 | ✅ | ✅ | ✅ | ➖ | ➖ |', text)
+        self.assertIn('| 0000001 | 疑似 RTL 错误 | 运算结果差异 | ❌ | ✅ | ✅ | ✅ | ✅ |', text)
+        self.assertIn('| 0000002 | NEMU 问题 | 参考模型或配置差异 | ❌ | ✅ | ✅ | ❌ | ➖ |', text)
+        self.assertIn('| 0000003 | 待确认 | 原因待确认 | ➖ | ✅ | ✅ | ✅ | ❌ |', text)
+        self.assertIn('| 0000004 | 环境错误 | 运行资源或依赖异常 | ➖ | ✅ | ✅ | ✅ | ➖ |', text)
         self.assertNotIn('private', text)
 
     def test_summary_handles_missing_and_failed_diagnoses_without_disclosure(self):
@@ -511,8 +528,14 @@ class CIPipelineTests(unittest.TestCase):
             regression.write_json(case / 'evidence.json', dict(case_facts=facts))
             if status is None:
                 (case / 'evidence.json').write_text('{')
-        text = debug.ci_tables(self.root, records, 4, 0, 4)
-        self.assertIn('| 4 | 0 | 4 | 0 | 0 | 0 | 0 | 4 | 0/4 | 1/4 | 0/4 | 0/4 |', text)
+        summary, outputs = self.root / 'summary', self.root / 'outputs'
+        batch = dict(total=4, passed=0, failed=4, case_metrics=records)
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(outputs)):
+            self.assertEqual(debug.count_summary(self.root, 'success', batch=batch), 'issues')
+        text = summary.read_text()
+        self.assertIn('AI analysis failed 2', text)
+        self.assertEqual(outputs.read_text().strip(), 'sting_warning=Issues Found · Non-PASS 4 · AI analysis failed 2')
+        self.assertIn('| 4 | 0 | 0 | 0 | 4 | 0/4 | 1/4 | 0/4 |', text)
         self.assertIn('取指页故障差异，AI 输出格式异常', text)
         self.assertIn('取指页故障差异，AI 接口响应异常', text)
         self.assertEqual(text.count('| case-'), 4)
@@ -528,22 +551,44 @@ class CIPipelineTests(unittest.TestCase):
         regression.write_json(case / 'evidence.json', dict(case_facts=facts))
         (case / 'analysis.md').write_text('优先怀疑 **STING**，清除 PTE 的 V 位后缺少同步')
         (case / 'waveform.fst').touch()
-        text = debug.ci_tables(self.root, records, 2, 0, 2)
+        text, _ = debug.ci_tables(self.root, records, 2, 0, 2)
         self.assertEqual(text.count('| 001-'), 2)
         self.assertNotIn('1/2', text)
         facts.update(run=self.root.name, classification_confirmed=False)
         regression.write_json(case / 'evidence.json', dict(case_facts=facts))
-        text = debug.ci_tables(self.root, records, 2, 0, 2)
-        self.assertIn('| 2 | 0 | 2 | 0 | 1 | 0 | 0 | 1 | 1/2 | 1/2 | 0/2 | 0/2 |', text)
+        text, _ = debug.ci_tables(self.root, records, 2, 0, 2)
+        self.assertIn('| 2 | 0 | 0 | 0 | 2 | 1/2 | 1/2 | 0/2 |', text)
         self.assertIn('PTE 的 V 位', text)
 
+    def test_self_checks_count_without_ai_and_ignore_unrelated_or_incomplete_results(self):
+        state = self.root / '.sting'
+        state.mkdir()
+        records = [dict(id=str(i), path=f'{i}.elf', status='failed', seed=42, input_sha256='input')
+                   for i in range(8)]
+        records[6]['status'] = 'timeout'
+        checks = {'0': dict(status='pass', seed=42, input_sha256='input'),
+                  '1': dict(status='failed', returncode=1),
+                  '2': dict(status='pass', seed=0),
+                  '3': dict(status='pass', input_sha256='other'),
+                  '4': dict(status='failed', returncode=127),
+                  '5': dict(status='unavailable'), '6': dict(status='pass'),
+                  '7': dict(status='failed', log_excerpt=None), 'other': dict(status='pass')}
+        regression.write_json(state / 'no-diff.json', checks)
+        text, _ = debug.ci_tables(self.root, records, 10, 2, 8)
+        self.assertIn('| 10 | 2 | 1 | 1 | 6 | 0/8 | 0/8 | 0/8 |', text)
+        self.assertIn('| 0 | 疑似 STING | 原因待确认 | ✅ |', text)
+        self.assertIn('| 1 | 待确认 | 原因待确认 | ❌ |', text)
+        (state / 'no-diff.json').write_text('{')
+        text, _ = debug.ci_tables(self.root, records, 10, 2, 8)
+        self.assertIn('| 10 | 2 | 0 | 0 | 8 |', text)
+
     def test_summary_all_pass_and_large_batch(self):
-        text = debug.ci_tables(self.root, [], 10, 10, 0)
+        text, _ = debug.ci_tables(self.root, [], 10, 10, 0)
         self.assertIn('无失败用例', text)
         self.assertNotIn('0/0', text)
         records = [dict(id=str(i), path=f'{i}.elf', status='timeout') for i in range(20000)]
-        text = debug.ci_tables(self.root, records, 20000, 0, 20000)
-        self.assertIn('| 20000 | 0 | 20000 | 0 | 0 | 0 | 0 | 20000 |', text)
+        text, _ = debug.ci_tables(self.root, records, 20000, 0, 20000)
+        self.assertIn('| 20000 | 0 | 0 | 0 | 20000 |', text)
         self.assertIn('条明细，详见共享目录', text)
         self.assertLess(len(text.encode()), 1024 ** 2)
 
@@ -560,9 +605,14 @@ class CIPipelineTests(unittest.TestCase):
         with patch.dict(os.environ, env):
             self.assertEqual(debug.publish_ci(argparse.Namespace(root=str(self.root))), 0)
         text = summary.read_text()
-        self.assertEqual(text.count('### '), 2)
+        self.assertEqual([line for line in text.splitlines() if line.startswith('### ')],
+                         ['### 1. Overall Summary', '### 2. Failure Details'])
+        self.assertNotIn('根因确认', text)
+        self.assertNotIn('⏳', text)
+        self.assertEqual([line.count('|') - 1 for line in text.splitlines() if line.startswith('|')],
+                         [8, 8, 8, 8, 8, 8])
         self.assertIn('## STING · Issues Found', text)
-        self.assertIn('| 5 | 3 | 2 | 0 | 0 | 0 | 0 | 2 |', text)
+        self.assertIn('| 5 | 3 | 0 | 0 | 2 |', text)
         self.assertIn('明细暂不可用', text)
         self.assertNotIn('private diagnosis', text)
         self.assertNotIn('率', text)
@@ -579,10 +629,11 @@ class CIPipelineTests(unittest.TestCase):
         cases = [
             ({}, {}, 0, 'All Passed', False),
             (dict(passed=9, failed=1), {}, 0, 'Issues Found', True),
-            (dict(passed=5, failed=5, stop_reason='failure_limit'), {}, 0, 'Threshold Reached', True),
-            (dict(passed=1, failed=5, stop_reason='failure_limit'), {}, 0, 'Threshold Reached', True),
-            (dict(passed=1, failed=5, stop_reason='failure_limit', unfinished=1), {}, 1, 'Incomplete', False),
+            (dict(passed=5, failed=5, self_check_failed=5, stop_reason='failure_limit'), {}, 0, 'Threshold Reached', True),
+            (dict(passed=1, failed=5, self_check_failed=5, stop_reason='failure_limit'), {}, 0, 'Threshold Reached', True),
+            (dict(passed=1, failed=5, self_check_failed=5, stop_reason='failure_limit', unfinished=1), {}, 1, 'Incomplete', False),
             (dict(passed=1, failed=1, stop_reason='failure_limit'), {}, 1, 'Incomplete', False),
+            (dict(passed=1, failed=5, self_check_failed=1, stop_reason='failure_limit'), {}, 1, 'Incomplete', False),
             (dict(passed=9), {}, 1, 'Incomplete', False),
             (dict(passed=9, failed=1, infrastructure_errors=1), {}, 1, 'Infrastructure Error', False),
             ({}, dict(STING_WORKER_RESULT='failure'), 1, 'Infrastructure Error', False),
@@ -591,7 +642,7 @@ class CIPipelineTests(unittest.TestCase):
         ]
         for changes, stages, code, label, warning in cases:
             counts = dict(total=10, passed=10, failed=0, unfinished=0, stop_reason=None,
-                          stop_after_failures=5, infrastructure_errors=0)
+                          stop_after_failures=5, self_check_failed=0, infrastructure_errors=0)
             counts.update(changes)
             summary.write_text('')
             outputs.write_text('')
@@ -622,14 +673,68 @@ class CIPipelineTests(unittest.TestCase):
             with patch.object(regression, 'crosscheck_failures', return_value={'case': dict(status='unavailable')}):
                 self.assertEqual(regression.diagnose(self.root), 1)
 
-    def test_batch_findings_do_not_dispatch_next_batch(self):
+    def test_ci_model_errors_keep_evidence_and_allow_continuation(self):
+        config = dict(ai=dict(enabled=True), execution={}, dut={}, paths=dict(scratch=str(self.root)),
+                      resources=dict(minimum_disk_free_gib=0), simulation=dict(build_profile='profile'))
+        worker = self.root / 'worker'
+        worker.mkdir()
+        records = [dict(id=str(i), path=f'{i}.elf', status='failed') for i in range(2)]
+        (worker / 'records.jsonl').write_text('\n'.join(map(json.dumps, records)))
+        statuses = ['request_failed', 'invalid_ai_output']
+
+        def analyze(directory, config, groups, refs, slots, publish):
+            results = []
+            for group, status in zip(groups, statuses):
+                item = dict(group, error='private error', evidence_bundle=dict(status=status))
+                results.append(item)
+                publish(item)
+            return results
+
+        with patch.object(regression, 'diagnosis_groups', return_value=(config, [])), \
+                patch.object(regression, 'analyze_groups', side_effect=analyze), \
+                patch.object(debug, 'collect', return_value={}), \
+                patch.object(regression, 'local_scratch', return_value=self.root), \
+                patch.dict(os.environ, STING_CI='1'):
+            self.assertEqual(regression.diagnose(self.root), 0)
+            report = regression.load(self.root / 'diagnosis.json')
+            self.assertEqual(report['summary']['generated'], 0)
+            self.assertEqual(report['summary']['model_failed'], 2)
+            self.assertFalse(report['delivery']['execution_complete'])
+            self.assertTrue(report['delivery']['ci_delivery_complete'])
+            self.assertEqual(regression.load(self.root / 'diagnosis-progress.json')['phase'], 'incomplete')
+            for i, status in enumerate(statuses):
+                facts = regression.load(self.root / f'failures/{i}/evidence.json')['case_facts']
+                self.assertEqual(facts['adapter_status'], status)
+                self.assertFalse(facts['ai_generated'])
+            with patch.dict(os.environ, STING_CI=''):
+                self.assertEqual(regression.diagnose(self.root), 1)
+            with patch.object(regression, 'STOP') as stop:
+                stop.is_set.return_value = True
+                self.assertEqual(regression.diagnose(self.root), 1)
+            statuses[1] = 'evidence_incomplete'
+            self.assertEqual(regression.diagnose(self.root), 1)
+            statuses[1] = 'invalid_ai_output'
+            config['replay'] = dict(enabled=True)
+            self.assertEqual(regression.diagnose(self.root), 1)  # Both required waves are missing.
+
+    def test_batch_findings_continue_but_execution_and_delivery_failures_stop_dispatch(self):
         env = dict(STING_CI='1', STING_BATCH_ROOT='full-1', STING_BATCH_INDEX='1',
-                   STING_RUN_DIR='full-1/batch-00001', STING_NEXT_INDEX='2')
-        result = dict(ok=False, total=5, passed=4, failed=1)
+                   STING_RUN_DIR='full-1/batch-00001', STING_NEXT_INDEX='2', GITHUB_REF_NAME='test',
+                   GITHUB_SHA='a' * 40, GITHUB_REPOSITORY='owner/test')
+        result = dict(ok=False, total=5, passed=4, failed=1, errors=[], missing=0, infrastructure_errors=0, input_errors=0)
         with patch.dict(os.environ, env, clear=True), patch.object(debug, 'ci_path', side_effect=lambda p: self.root / p), \
                 patch.object(regression, 'summarize', return_value=result), patch.object(regression, 'aggregate_batches'), \
-                patch.object(regression, 'diagnose', return_value=0), patch.object(debug.subprocess, 'run') as dispatch:
+                patch.object(regression, 'diagnose', return_value=0) as diagnose, \
+                patch.object(debug.subprocess, 'run') as dispatch:
             self.assertEqual(debug.static_ci('finalize'), 0)
+            dispatch.assert_called_once()
+            dispatch.reset_mock()
+            for worker, code in [('cancelled', 0), ('failure', 1)]:
+                with patch.dict(os.environ, STING_WORKER_RESULT=worker):
+                    self.assertEqual(debug.static_ci('finalize'), code)
+            diagnose.return_value = 1
+            self.assertEqual(debug.static_ci('finalize'), 1)
+            diagnose.return_value = 0
             result['infrastructure_errors'] = 1
             self.assertEqual(debug.static_ci('finalize'), 1)
             dispatch.assert_not_called()
@@ -667,23 +772,34 @@ class CIPipelineTests(unittest.TestCase):
         arguments.threads = 7
         arguments.backend = backend
         sequence = []
+        simultaneous = threading.Barrier(2, timeout=5)
+
+        def seal_model(config, before, emu, backend, trace, output, build_dir):
+            profile = dict(backend=backend, threads=1 if backend == 'gsim' else 7, dut=config['dut'],
+                           format=trace, emu=emu, emu_sha256='hash')
+            regression.write_json(output, profile)
+            return profile
 
         def native_build(command, **kwargs):
             self.assertTrue((target / 'before.json').is_file())
             self.assertIn('NEMU_HOME', kwargs['env'])
-            self.assertEqual(kwargs['env']['NOOP_HOME'], str(target / 'XiangShan'))
             self.assertNotIn('shell', kwargs)
-            sequence.append((command, kwargs['cwd']))
+            cwd = kwargs['cwd']
+            self.assertEqual(kwargs['env']['NOOP_HOME'], str(cwd.parent / 'XiangShan'))
+            if cwd.name == 'XiangShan':
+                simultaneous.wait()
+            sequence.append((command, cwd))
 
         with patch.object(debug, 'deployment', return_value=self.settings), \
                 patch.object(debug, 'clean_source') as clean, \
                 patch.object(debug, 'bind_sources'), \
                 patch.object(debug, 'git', return_value='a' * 40), \
-                patch.object(debug, 'check_resources') as resources, \
+                patch.object(debug, 'check_resources', return_value=True) as resources, \
                 patch.object(debug, 'source_snapshot', return_value={'sources': 'fixture'}), \
                 patch.object(debug.subprocess, 'run', side_effect=native_build), \
-                patch.object(debug, 'seal_profile') as seal, \
-                patch.object(regression, 'artifact_info', return_value={'emu': {}, 'nemu': {}}), \
+                patch.object(debug, 'seal_profile', side_effect=seal_model) as seal, \
+                patch.object(regression, 'artifact_info', return_value={'emu': {}, 'nemu': {},
+                             'no_diff_emu': dict(sha256='hash')}), \
                 patch.object(regression, 'queue_config', side_effect=lambda config, *_: config), \
                 patch.object(regression.SharedQueue, 'join') as join:
             debug.build(arguments)
@@ -691,20 +807,27 @@ class CIPipelineTests(unittest.TestCase):
         resources.assert_called_once()
         self.assertEqual(sequence[0][0], ['make', self.settings['nemu_config']])
         self.assertEqual(sequence[1][1], target / 'NEMU')
-        self.assertEqual(sequence[2][1], target / 'XiangShan')
         native = backend == 'gsim'
-        self.assertEqual(sequence[2][0][1], 'gsim' if native else 'emu')
-        self.assertIn('GSIM=1' if native else 'GSIM=0', sequence[2][0])
-        self.assertIn('EMU_THREADS=1' if native else 'EMU_THREADS=7', sequence[2][0])
-        self.assertEqual(seal.call_args.args[3], backend)
-        self.assertEqual(seal.call_args.args[-1], target / f'XiangShan/build/{backend}-compile')
+        commands = {cwd: command for command, cwd in sequence[2:]}
+        self.assertEqual(set(commands), {target / 'XiangShan', target / 'no-diff/XiangShan'})
+        self.assertIn('EMU_TRACE=fst', commands[target / 'XiangShan'])
+        self.assertIn('EMU_TRACE=0', commands[target / 'no-diff/XiangShan'])
+        for command in commands.values():
+            self.assertEqual(command[1], 'gsim' if native else 'emu')
+            self.assertIn('GSIM=1' if native else 'GSIM=0', command)
+            self.assertIn('EMU_THREADS=1' if native else 'EMU_THREADS=7', command)
+            self.assertIn('NO_DIFF=0', command)
+        self.assertEqual(sum(int(command[-1][2:]) for command in commands.values()), self.settings['compiler_jobs'])
+        self.assertEqual(seal.call_count, 2)
+        for call in seal.call_args_list:
+            self.assertEqual(call.args[3], backend)
+            self.assertEqual(call.args[-1], call.args[1].parent / f'XiangShan/build/{backend}-compile')
         frozen = join.call_args.args[0]
         self.assertEqual(frozen['simulation']['backend'], backend)
         self.assertEqual(frozen['simulation']['threads'], 1 if native else 'auto')
         self.assertEqual(frozen['replay']['mode'], 'window' if native else 'auto')
         self.assertEqual(list(frozen['replay']['profiles']), [backend])
-        self.assertIn('EMU_TRACE=fst', sequence[2][0])
-        seal.assert_called_once()
+        self.assertEqual(frozen['paths']['no_diff_emu'], str(target / 'no-diff/XiangShan/build/emu'))
         join.assert_called_once()
         self.assertTrue((target / 'framework/scripts/sting/ai_adapter.py').is_file())
 
@@ -1059,18 +1182,21 @@ riscv64-xs-ref_defconfig:
             self.assertEqual(third['requested_dut_commit'], args.dut_sha)
             self.assertEqual(resources.call_count, 1)
             self.assertEqual(regression.load(Path(args.root) / 'config.json')['execution']['limit'], 2)
-            self.assertEqual(builds.read_text().splitlines(), ['nemu', 'emu'])
+            self.assertEqual(builds.read_text().splitlines(), ['nemu', 'emu', 'emu'])
+            self.assertFalse(first['no_diff_cache_hit'])
+            self.assertTrue(third['no_diff_cache_hit'])
+            self.assertNotEqual(first['artifacts']['emu']['path'], first['artifacts']['no_diff_emu']['path'])
             args.dut_sha = self.commit(dut, 'Top.scala', 'new RTL')
             self.assertFalse(run(4)['cache_hit'])
             args.xs_config = 'OtherConfig'
             self.assertFalse(run(5)['cache_hit'])
-            self.assertEqual(builds.read_text().splitlines(), ['nemu', 'emu', 'emu', 'emu'])
+            self.assertEqual(builds.read_text().splitlines(), ['nemu'] + ['emu'] * 6)
             (Path(args.root) / 'XiangShan/build/emu').write_bytes(b'corrupt')
             self.assertFalse(run(6)['cache_hit'])
             self.assertTrue(run(7)['cache_hit'])
             tools.return_value = {'cc': 'two'}
             self.assertFalse(run(8)['cache_hit'])
-            self.assertEqual(builds.read_text().splitlines()[-2:], ['nemu', 'emu'])
+            self.assertEqual(builds.read_text().splitlines()[-3:], ['nemu', 'emu', 'emu'])
             args.nemu_sha = self.commit(nemu, 'ref.c', 'new reference')
             ninth = run(9)
             self.assertTrue(ninth['cache_hit'])
@@ -1079,12 +1205,17 @@ riscv64-xs-ref_defconfig:
             self.assertEqual(regression.load(Path(args.root) / 'profile.sources.json')['nemu_commit'], args.nemu_sha)
             self.assertEqual(builds.read_text().splitlines().count('nemu'), 3)
             self.assertEqual(regression.digest(first['artifacts']['emu']['path']), first['artifacts']['emu']['sha256'])
-            args.trace = False
+            Path(ninth['artifacts']['no_diff_emu']['path']).write_bytes(b'corrupt')
             with patch.object(debug, 'native_make', side_effect=RuntimeError('build stopped')):
                 with self.assertRaisesRegex(RuntimeError, 'build stopped'):
                     run(10)
-            self.assertFalse(run(11)['cache_hit'])
-            self.assertTrue(run(12)['cache_hit'])
+            refreshed = run(11)
+            self.assertTrue(refreshed['cache_hit'])
+            self.assertFalse(refreshed['no_diff_cache_hit'])
+            args.trace = False
+            untraced = run(12)
+            self.assertTrue(untraced['cache_hit'])
+            self.assertNotIn('no_diff_emu', untraced['artifacts'])
             args.threads = 3
             inspect.return_value = dict(threads=3, detection='fixture')
             self.assertFalse(run(13)['cache_hit'])

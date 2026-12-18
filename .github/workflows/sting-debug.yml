@@ -36,7 +36,7 @@ on:
         type: boolean
         default: true
       num:
-        description: Global case count across all hosts
+        description: Global case count across all hosts (0 for the entire filelist)
         type: number
         default: 10
       slots:
@@ -61,7 +61,7 @@ on:
         type: number
         default: 1
       stop_after_failures:
-        description: Stop new claims after N global non-PASS results; 0 disables
+        description: Only when num=0, stop new claims after N failed No-Diff self-checks (0 disables)
         type: number
         default: 5
   workflow_call:

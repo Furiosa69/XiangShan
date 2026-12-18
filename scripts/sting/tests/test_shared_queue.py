@@ -23,7 +23,7 @@ def claim_worker(directory, token):
     owner = dict(session=token, hostname=token, pid=os.getpid())
     while entry := queue.claim(owner):
         queue.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
-                                        elapsed_seconds=1, attempts=[]))
+                                        elapsed_seconds=1, attempts=[], no_diff=dict(status='failed')))
 
 
 def join_worker(config, results):
@@ -239,14 +239,15 @@ class SharedQueueTests(unittest.TestCase):
         queue = self.queue()
         self.assertEqual(self.run_mock(queue), 1)
         before = queue.status()
-        self.assertTrue(before['stopped'])
-        self.assertEqual((before['failed'], before['pending']), (1, 1))
+        self.assertFalse(before['stopped'])
+        self.assertEqual((before['failed'], before['pending'], before['diff_only'], before['self_check_failed']),
+                         (2, 0, 2, 0))
         path = next(queue.directory.glob('claims/*/*/result.json'))
         original = regression.load(path)
-        with patch.object(debug, 'wait_for_admission', return_value=dict(slots=[self.slot])) as admit, \
+        self.assertEqual(original['no_diff']['status'], 'pass')
+        with patch.object(regression, 'run_case', side_effect=AssertionError('duplicate self-check')), \
                 patch.object(debug, 'export', wraps=debug.export) as export:
             regression.diagnose(queue.directory, allow_incomplete=True, replay_slots=1)
-            self.assertEqual(admit.call_args.kwargs['requested'], 1)
         check = regression.load(queue.directory / 'no-diff.json')[original['id']]
         self.assertEqual(check['status'], 'pass')
         self.assertEqual(check['input_sha256'], original['input_sha256'])
@@ -257,8 +258,14 @@ class SharedQueueTests(unittest.TestCase):
         self.assertIn('--diff', original['attempts'][-1]['command'])
         self.assertEqual(regression.load(path), original)
         self.assertEqual(queue.status(), before)
-        group = export.call_args.args[1][0]
+        group = next(g for g in export.call_args.args[1] if original['id'] in g['members'])
         self.assertEqual(group['execution']['no_diff'], check)
+        summary = self.root / 'summary'
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
+            self.assertEqual(debug.count_summary(queue.directory, 'success'), 'issues')
+        self.assertIn('| 2 | 0 | 2 | 0 | 0 |', summary.read_text())
+        self.assertIn('| 0000 | 疑似 STING |', summary.read_text())
+        self.assertIn('Pending 0', summary.read_text())
         self.assertIn('different at pc', group['evidence'])
         report = next(queue.directory.glob('failures/*/analysis.md'))
         self.assertIn('复测 \x60--no-diff\x60 的结果为 \x60pass\x60', report.read_text())
@@ -289,6 +296,12 @@ class SharedQueueTests(unittest.TestCase):
             self.assertEqual(check['status'], 'failed')
             self.assertIn('HIT BAD TRAP', check['log_excerpt'])
             self.emulator.write_text('changed')
+            self.assertEqual(regression.crosscheck_failures(queue.directory, queue.config, 0)[case_id], check)
+            # Legacy records without an inline check still need the original verified binary.
+            path = next(queue.directory.glob('claims/*/*/result.json'))
+            legacy = regression.load(path)
+            legacy.pop('no_diff')
+            regression.write_json(path, legacy)
             check = regression.crosscheck_failures(queue.directory, queue.config, 0)[case_id]
             self.assertEqual(check['status'], 'unavailable')
             self.assertIn('EMU differs', check['error'])
@@ -572,8 +585,8 @@ class SharedQueueTests(unittest.TestCase):
                     self.assertGreater(snapshot['infrastructure_errors'], 0)
                     warning.assert_not_called()
                 else:
-                    self.assertEqual((snapshot['failed'], snapshot['pending']), (1, 2))
-                    warning.assert_called_once_with(1, True)
+                    self.assertEqual((snapshot['failed'], snapshot['pending'], snapshot['self_check_failed']), (3, 0, 0))
+                    warning.assert_called_once_with(3, False)
 
     def test_ci_distinguishes_emu_launch_errors_from_difftest_mismatches(self):
         record = dict(status='failed', attempts=[dict(returncode=1)], evidence='Difftest mismatch')
@@ -582,6 +595,27 @@ class SharedQueueTests(unittest.TestCase):
         self.assertTrue(regression.execution_error(record))
         record.update(attempts=[], evidence='error while loading shared libraries')
         self.assertTrue(regression.execution_error(record))
+
+    def test_fixed_total_ci_drains_queue_despite_failures_and_worker_num_zero(self):
+        self.cases(5)
+        self.config['queue']['stop_after_failures'] = 1
+        queue = self.queue(total=4)
+        self.assertEqual(queue.failure_limit, 0)
+
+        def failure(config, entry, *args):
+            return dict(id=entry['id'], path=entry['path'], status='failed', attempts=[], elapsed_seconds=1)
+
+        outputs = self.root / 'outputs'
+        with patch.object(regression, 'admit', return_value=dict(slots=[self.slot])), \
+                patch.object(regression, 'run_case', side_effect=failure), \
+                patch.dict(os.environ, GITHUB_OUTPUT=str(outputs)):
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, slots=1, ci=True), 0)
+        status = regression.SharedQueue(queue.directory).status()
+        self.assertEqual((status['failed'], status['pending'], status['stop_after_failures']), (4, 0, 0))
+        self.assertTrue(status['complete'])
+        self.assertFalse(status['stopped'])
+        self.assertIn('Issues Found · Non-PASS 4', outputs.read_text())
+        self.assertFalse((queue.directory / 'stop-after-failures.json').exists())
 
     def test_failure_limit_stops_claims_and_drains_existing_work(self):
         self.cases(5)
@@ -592,7 +626,8 @@ class SharedQueueTests(unittest.TestCase):
         first = queue.claim(owner)
         active = other.claim(owner)
         def result(entry):
-            return dict(id=entry['id'], path=entry['path'], status='failed', elapsed_seconds=1, attempts=[])
+            return dict(id=entry['id'], path=entry['path'], status='failed', elapsed_seconds=1,
+                        attempts=[], no_diff=dict(status='failed'))
         queue.finish(first, owner, result(first))
         self.assertTrue(other.stopped())
         self.assertIsNone(other.claim(owner))
@@ -605,15 +640,75 @@ class SharedQueueTests(unittest.TestCase):
         self.assertEqual((status['failed'], status['pending'], status['unfinished']), (2, 3, 0))
         self.assertFalse(regression.SharedQueue(queue.directory).pending_hint())
 
-    def test_failure_limit_run_stops_without_user_interrupt(self):
+    def test_inline_self_check_uses_separate_model_before_next_claim(self):
+        self.cases(4)
+        self.config['queue']['stop_after_failures'] = 1
+        self.config['execution']['seed'] = 42
+        log = self.root / 'order'
+        header = self.emulator.read_text().split('print(')[0] + (
+            "import sys, pathlib\n"
+            "image = pathlib.Path(sys.argv[sys.argv.index('-i') + 1]).name\n"
+            "assert sys.argv[sys.argv.index('--seed')+1] == '42'\n"
+            f"with open({str(log)!r}, 'a') as f: print(image, '--diff' in sys.argv, file=f)\n")
+        self.emulator.write_text(header + "assert '--diff' in sys.argv\nprint('DiffTest mismatch')\nsys.exit(1)\n")
+        plain = self.root / 'plain'
+        plain.write_text(header + "assert '--no-diff' in sys.argv and '--diff' not in sys.argv\n"
+                         "if image == '0000.elf': print('HIT GOOD TRAP')\n"
+                         "else: print('HIT BAD TRAP'); sys.exit(1)\n")
+        plain.chmod(0o755)
+        self.config['paths']['no_diff_emu'] = str(plain)
+        queue = self.queue()
+        with patch.object(regression, 'admit', return_value=dict(slots=[self.slot])):
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, slots=1, ci=True), 0)
+        self.assertEqual(log.read_text().splitlines(), ['0000.elf True', '0000.elf False',
+                                                        '0001.elf True', '0001.elf False'])
+        status = queue.status()
+        self.assertTrue(status['stopped'])
+        self.assertEqual((status['failed'], status['diff_only'], status['self_check_failed'], status['pending']),
+                         (2, 1, 1, 2))
+        self.assertEqual(regression.load(queue.directory / 'stop-after-failures.json')['failed'], 1)
+        checks = {}
+        self.assertEqual(regression.progress_counts(queue.directory, checks), (4, 0, 2))
+        self.assertEqual(checks, dict(diff_only=1, self_check_failed=1, stop_after_failures=1))
+        for path in queue.directory.glob('claims/*/*/result.json'):
+            record = regression.load(path)
+            check = record['no_diff']
+            self.assertEqual(check['emu_sha256'], regression.digest(plain))
+            self.assertEqual(check['cpus'], record['cpus'])
+            self.assertEqual(check['input_sha256'], record['input_sha256'])
+            self.assertEqual(check['log_sha256'], regression.digest(check['log_path']))
+        summary = self.root / 'summary'
+        with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
+            self.assertEqual(debug.count_summary(queue.directory, 'success'), 'threshold')
+        self.assertIn('| 4 | 0 | 1 | 1 | 0 |', summary.read_text())
+        self.assertIn('Pending 2', summary.read_text())
+
+    def test_unavailable_self_check_preserves_original_and_fails_ci_without_stopping(self):
+        self.cases(2)
+        self.config['queue']['stop_after_failures'] = 1
+        self.emulator.write_text(self.emulator.read_text().split('print(')[0] + "print('DiffTest mismatch')\n")
+        queue = self.queue()
+        with patch.object(regression, 'admit', return_value=dict(slots=[self.slot])), \
+                patch.object(regression, 'no_diff_case', side_effect=OSError('disk full')):
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, slots=1, ci=True), 1)
+        status = queue.status()
+        self.assertFalse(status['stopped'])
+        self.assertEqual((status['failed'], status['infrastructure_errors'], status['self_check_failed']), (2, 2, 0))
+        for path in queue.directory.glob('claims/*/*/result.json'):
+            result = regression.load(path)
+            self.assertEqual(result['no_diff']['status'], 'unavailable')
+            self.assertIn('mismatch', result['evidence'])
+
+    def test_timeout_does_not_trigger_failure_limit(self):
         self.cases(5)
         self.config['queue']['stop_after_failures'] = 2
         queue = self.queue()
         def failure(config, entry, *arguments):
             return dict(id=entry['id'], path=entry['path'], status='timeout', elapsed_seconds=1, attempts=[])
         self.assertEqual(self.run_mock(queue, run_case=failure), 1)
-        self.assertEqual(queue.status()['failed'], 2)
-        self.assertEqual(queue.status()['pending'], 3)
+        self.assertEqual(queue.status()['failed'], 5)
+        self.assertEqual(queue.status()['pending'], 0)
+        self.assertFalse(queue.stopped())
         self.assertFalse(regression.STOP.is_set())
 
     def test_failure_limit_excludes_manual_interruptions(self):
@@ -718,7 +813,8 @@ class SharedQueueTests(unittest.TestCase):
         self.config['ai'].update(enabled=True, auto_diagnose=True, controller_hostname='node038.example')
         queue = self.queue()
         def failure(config, entry, *arguments):
-            return dict(id=entry['id'], path=entry['path'], status='failed', elapsed_seconds=1, attempts=[])
+            return dict(id=entry['id'], path=entry['path'], status='failed', elapsed_seconds=1, attempts=[],
+                        no_diff=dict(status='failed'))
         self.assertEqual(self.run_mock(queue, run_case=failure), 1)
         with patch.object(regression, 'diagnose', return_value=0) as diagnose:
             self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 0)
@@ -729,6 +825,15 @@ class SharedQueueTests(unittest.TestCase):
         self.assertEqual(state['status'], 'completed')
         self.assertTrue(state['report'].endswith('diagnosis.partial.json'))
         self.assertFalse(queue.status()['complete'])
+
+    def test_model_warning_does_not_mark_auto_diagnosis_complete(self):
+        queue = self.automatic_queue()
+        regression.write_json(queue.directory / 'diagnosis.json', dict(summary=dict(model_failed=1)))
+        with patch.object(queue, 'status', return_value=dict(complete=True)), \
+                patch.object(regression, 'diagnose', return_value=0):
+            self.assertEqual(regression.auto_diagnose(queue, 'node038.example'), 0)
+        self.assertEqual(regression.load(queue.directory / 'auto-diagnosis.json')['status'], 'incomplete')
+        self.assertFalse((queue.directory / 'auto-diagnosis.complete.json').exists())
 
     def test_auto_diagnosis_waits_for_global_completion_and_runs_once(self):
         queue = self.automatic_queue()

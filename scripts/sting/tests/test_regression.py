@@ -228,6 +228,20 @@ print('# 错误现象\\n' + key + '\\n# AI初步推理\\n待核实。\\n# 结合
         with self.assertRaises(FileExistsError):
             self.run_mock(directory)
 
+    def test_static_shard_self_checks_before_diagnosis(self):
+        self.cases(1)
+        self.config['execution']['crosscheck_diff'] = True
+        self.write_emu("import sys\nif '--diff' in sys.argv: print('DiffTest mismatch'); sys.exit(1)\n"
+                       "assert '--no-diff' in sys.argv\nprint('HIT GOOD TRAP')")
+        directory = self.planned()
+        self.assertEqual(self.run_mock(directory), 0)
+        result = regression.summarize(directory)
+        self.assertEqual(result['failed'], 1)
+        self.assertEqual(result['case_metrics'][0]['no_diff']['status'], 'pass')
+        with patch.object(regression, 'no_diff_case', side_effect=AssertionError('duplicate self-check')):
+            checks = regression.crosscheck_failures(directory, self.config, 1)
+        self.assertEqual(checks[result['case_metrics'][0]['id']]['status'], 'pass')
+
     def test_no_good_trap_is_failure_and_deduplicated(self):
         self.write_emu("print('difftest mismatch at PC=0x80000000')")
         self.cases()
@@ -392,6 +406,16 @@ print('# 错误现象\\n' + key + '\\n# AI初步推理\\n待核实。\\n# 结合
         with self.assertRaises((ValueError, OSError)):
             regression.current_batch(root, 1, self.config['paths']['results'])
         self.assertFalse(regression.aggregate_batches(root)['ok'])
+        previous = Path(state['batches'][0]['run_dir']) / 'summary.json'
+        summary = dict(total=2, passed=1, failed=1, input_errors=0, errors=[], missing=0, infrastructure_errors=0, ok=False)
+        regression.write_json(previous, summary)
+        regression.current_batch(root, 1, self.config['paths']['results'], ci=True)
+        with self.assertRaises(ValueError):
+            regression.current_batch(root, 1, self.config['paths']['results'])
+        for changes in (dict(infrastructure_errors=1), dict(missing=1), dict(errors=['invalid']), dict(passed=0)):
+            regression.write_json(previous, dict(summary, **changes))
+            with self.assertRaises(ValueError):
+                regression.current_batch(root, 1, self.config['paths']['results'], ci=True)
 
     def test_resource_admission_avoids_busy_smt_and_honors_quotas(self):
         self.config['paths']['scratch'] = str(self.root)

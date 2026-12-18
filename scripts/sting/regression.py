@@ -439,6 +439,10 @@ def case_disk_bytes(config, entry):
     execution = config['execution']
     attempts = execution['retries'] + 1
     copied = entry['size'] if config.get('staging', {}).get('mode', 'copy') == 'copy' else 0
+    if execution.get('crosscheck_diff') and execution.get('diff', True):
+        # The original log stays on disk until the self-check finishes.
+        attempts += 1
+        copied = entry['size']
     return copied + int((2 * execution['max_decoded_mib'] +
                          attempts * (execution['max_log_mib'] + execution.get('max_telemetry_mib', 2)) + 1) * 1024 ** 2)
 
@@ -1045,6 +1049,9 @@ def artifact_info(config):
     check_binary(config)
     result = {key: dict(path=config['paths'][key], sha256=digest(config['paths'][key]))
               for key in (['emu', 'nemu'] if config['execution'].get('diff', True) else ['emu'])}
+    if 'no_diff_emu' in config['paths']:
+        path = config['paths']['no_diff_emu']
+        result['no_diff_emu'] = dict(path=path, sha256=digest(path))
     result['emu']['simulation'] = verify_simulation(config)
     profile = debug.profile_path(config)
     if profile and profile.is_file():
@@ -1183,6 +1190,11 @@ def execution_error(record):
             r'error while loading shared libraries|permission denied|no space left on device|'
             r'cannot open shared object file|exec format error', record.get('evidence', record.get('log_excerpt', '')), re.I))
     return False
+
+
+def case_execution_error(record):
+    check = record.get('no_diff')
+    return execution_error(record) or bool(check and execution_error(check))
 
 
 def classify(status, evidence):
@@ -1575,6 +1587,15 @@ def worker_count(cases, slots):
     return max(1, min(cases, slots or cases))
 
 
+def simulation_files(config):
+    files = [('emu', 'emu')]
+    if config['execution'].get('diff', True):
+        files.append(('nemu', 'nemu.so'))
+        if 'no_diff_emu' in config['paths']:
+            files.append(('no_diff_emu', 'emu-no-diff'))
+    return files
+
+
 def run(directory, server_name, slots=0):
     import debug
     directory = Path(directory)
@@ -1602,9 +1623,7 @@ def run(directory, server_name, slots=0):
         scratch = root / name(directory.name) / server_name
         scratch.mkdir(parents=True)
         artifacts = load(directory / 'artifacts.json')
-        artifact_files = [('emu', 'emu')]
-        if config['execution'].get('diff', True):
-            artifact_files.append(('nemu', 'nemu.so'))
+        artifact_files = simulation_files(config)
         disk.check(sum(Path(config['paths'][key]).stat().st_size for key, _ in artifact_files))
         for key, local_name in artifact_files:
             shutil.copy2(config['paths'][key], scratch / local_name)
@@ -1648,7 +1667,9 @@ def run(directory, server_name, slots=0):
                             disk.reserve(reservation)
                             pending.popleft()
                             slot = dict(slot, disk_reserved_bytes=reservation)
-                            active[executor.submit(run_case, config, entry, slot, scratch, directory.name)] = slot
+                            future = executor.submit(run_checked_case, config, entry, slot, scratch,
+                                                     directory.name, directory, artifacts)
+                            active[future] = slot
                         peak_active = max(peak_active, len(active))
                         if available:
                             stalled = time.monotonic()
@@ -1753,6 +1774,8 @@ def summarize(directory):
                                             cpu_percent_mean=record['attempts'][0].get('cpu_percent_mean')
                                             if record['attempts'] else None,
                                             **counters))
+                        if 'no_diff' in record:
+                            metrics[-1].update(no_diff=record['no_diff'], seed=record.get('seed'))
                         actual.add(case_id)
                         seen[case_id] = record
                         if record['status'] != 'pass':
@@ -1791,7 +1814,7 @@ def summarize(directory):
     peak = max((record['peak_rss_bytes_sampled'] for record in seen.values()), default=0)
     if set(seen) != set(expected):
         errors.append('global case reconciliation failed')
-    infrastructure = sum(execution_error(record) for record in seen.values()) + len(errors)
+    infrastructure = sum(case_execution_error(record) for record in seen.values()) + len(errors)
     wall_seconds = max(ends) - min(starts) if len(starts) == len(timings) and starts else max(timings.values(), default=0)
     allocated_seconds = sum(wall * capacities[server] for server, wall in timings.items())
     counted = [item for item in metrics if item['instructions'] is not None]
@@ -1874,6 +1897,41 @@ def needs_no_diff(record):
     return bool(DIFF_MISMATCH.search(record.get('evidence', '')))
 
 
+def self_check_status(record, check):
+    # The global stop marker and the published FAIL count use exactly the same predicate.
+    if record['status'] != 'failed' or not isinstance(check, dict) or check.get('status') not in ('pass', 'failed'):
+        return None
+    if any(record.get(k) is not None and check.get(k, record[k]) != record[k] for k in ('input_sha256', 'seed')):
+        return None
+    try:
+        if check.get('instruction_limit_hit') or execution_error(check):
+            return None
+    except (TypeError, AttributeError, KeyError):
+        return None
+    if check['status'] == 'pass' and check.get('returncode', 0) != 0:
+        return None
+    return check['status']
+
+
+def run_checked_case(config, entry, slot, scratch, run_id, directory, artifacts):
+    # Keep the same claim and admitted cores until both attempts have finished.
+    record = run_case(config, entry, slot, scratch, run_id)
+    if not config['execution'].get('crosscheck_diff') or not needs_no_diff(record) or STOP.is_set():
+        return record
+    key = 'no_diff_emu' if 'no_diff_emu' in artifacts else 'emu'
+    print(f"[No-Diff] {entry['path']} 差分失败，立即自检。", flush=True)
+    try:
+        with tempfile.TemporaryDirectory(prefix='no-diff-', dir=scratch) as temp:
+            work = Path(temp)
+            os.link(scratch / ('emu-no-diff' if key == 'no_diff_emu' else 'emu'), work / 'emu')
+            check = no_diff_case(directory, work, config, entry, record, slot)
+    except Exception as error:
+        check = dict(status='interrupted' if STOP.is_set() else 'unavailable', error=str(error)[:500])
+    record['no_diff'] = dict(check, emu_sha256=artifacts[key]['sha256'])
+    print(f"[No-Diff] {entry['path']} {check['status']}", flush=True)
+    return record
+
+
 def no_diff_case(directory, work, config, entry, original, slot):
     """Keep the original attempt, evidence and counters independent of this run."""
     runtime = copy.deepcopy(config)
@@ -1909,8 +1967,14 @@ def no_diff_case(directory, work, config, entry, original, slot):
 
 def crosscheck_failures(directory, config, replay_slots):
     import debug
-    pending = deque(record for record, _ in debug.failure_records(directory) if needs_no_diff(record))
-    checks = {}
+    pending, checks = deque(), {}
+    for record, _ in debug.failure_records(directory):
+        if not needs_no_diff(record):
+            continue
+        if 'no_diff' in record:
+            checks[record['id']] = record['no_diff']
+        else:
+            pending.append(record)  # Older runs did not self-check on the worker.
     if not pending:
         return checks
     total = len(pending)
@@ -1918,7 +1982,8 @@ def crosscheck_failures(directory, config, replay_slots):
     report_progress(directory, 'no_diff', f'开始 --no-diff 交叉验证，共 {total} 例。')
     try:
         entries = {entry['id']: entry for entry in load(directory / 'manifest.json')}
-        emu = load(directory / 'artifacts.json')['emu']
+        key = 'no_diff_emu' if 'no_diff_emu' in config['paths'] else 'emu'
+        emu = load(directory / 'artifacts.json')[key]
         floor = config['resources']['minimum_disk_free_gib']
         root = local_scratch(config['paths']['scratch'], floor)
         disk = DiskBudget(root, floor)
@@ -1927,10 +1992,10 @@ def crosscheck_failures(directory, config, replay_slots):
         with HostLock(root), tempfile.TemporaryDirectory(prefix='sting-no-diff-', dir=root) as temp, \
                 ThreadPoolExecutor(max_workers=workers) as pool:
             work = Path(temp)
-            disk.check(Path(config['paths']['emu']).stat().st_size)
-            shutil.copy2(config['paths']['emu'], work / 'emu')
+            disk.check(Path(config['paths'][key]).stat().st_size)
+            shutil.copy2(config['paths'][key], work / 'emu')
             if digest(work / 'emu') != emu['sha256']:
-                raise RuntimeError('no-diff EMU differs from original')
+                raise RuntimeError('no-diff EMU differs from sealed artifact')
             while pending and not STOP.is_set():
                 room = min(workers, len(pending), disk.capacity(per_case))
                 if not room:
@@ -2048,6 +2113,11 @@ def diagnosis_groups(directory, allow_incomplete=False, snapshot=None):
 DEFAULT_AI_SLOTS = 2
 
 
+def model_failure(item):
+    # Only trust explicit model failures from a verified adapter evidence bundle.
+    return (item.get('evidence_bundle') or {}).get('status') in ('request_failed', 'invalid_ai_output')
+
+
 def diagnose(directory, ai_config=None, source_references=(), allow_incomplete=False, replay_config=None,
              reuse_replay=False, replay_slots=0, ai_slots=DEFAULT_AI_SLOTS):
     directory = state_directory(directory)
@@ -2078,6 +2148,10 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
                 atomic_json(directory / 'no-diff.json', checks)
         elif (directory / 'no-diff.json').is_file():
             checks = load(directory / 'no-diff.json')
+        else:
+            checks = {r['id']: r['no_diff'] for r, _ in debug.failure_records(directory) if 'no_diff' in r}
+            if checks:
+                atomic_json(directory / 'no-diff.json', checks)
     replay_evidence = (debug.collect_saved(directory, config) if reuse_replay
                        else debug.collect(directory, config, replay_slots=replay_slots))
     if checks or debug.replay_settings(config)['enabled'] or config.get('simulation', {}).get('build_profile'):
@@ -2118,6 +2192,7 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
     summary = dict(total=len(result), generated=sum(bool(item.get('diagnosis')) and 'error' not in item
                                                   for item in result),
                    processing_failed=sum('error' in item for item in result),
+                   model_failed=sum(model_failure(item) for item in result),
                    request_failed=sum((item.get('evidence_bundle') or {}).get('status') == 'request_failed'
                                       for item in result))
     write_json(report_path, dict(status='pending_human_review', enabled=config['ai']['enabled'],
@@ -2126,16 +2201,24 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
     print(f'AI 诊断报告：{report_path}；失败分组：{len(result)}', flush=True)
     managed = bool(os.environ.get('STING_CI'))
     delivery_required = debug.replay_settings(config)['enabled'] or config.get('simulation', {}).get('build_profile')
-    failed = bool(STOP.is_set() or summary['processing_failed'])
+    failed = STOP.is_set() or any('error' in item and not (managed and model_failure(item)) for item in result)
     if managed:
-        failed |= bool(summary['request_failed'] or any(execution_error(check) for check in checks.values()))
+        failed |= any(execution_error(check) for check in checks.values())
+        if delivery_required and not delivered['complete']:
+            failed |= not delivered.get('ci_delivery_complete', delivered.get('execution_complete'))
+    warning = managed and not failed and summary['model_failed']
     review_pending = bool(not failed and delivery_required and not delivered['complete'])
-    # CI can finish with an open causal question. Missing required artifacts still fail the job.
-    if review_pending and managed and not delivered.get('execution_complete'):
-        failed, review_pending = True, False
-    phase = 'interrupted' if STOP.is_set() else 'review_pending' if review_pending else 'incomplete' if failed else 'completed'
-    message = ('报告已生成；交付或因果关联仍待补充/复核，不等于接口失败。' if review_pending else
-               '存在中断、处理错误或证据缺失。' if failed else '报告已生成，待人工复核。')
+    if failed:
+        phase = 'interrupted' if STOP.is_set() else 'incomplete'
+        message = '存在中断、处理错误或证据缺失。'
+    elif warning:
+        phase = 'incomplete'
+        message = f"AI 分析失败 {summary['model_failed']}/{summary['total']} 组，已保留证据，可续诊。CI 继续执行。"
+    elif review_pending:
+        phase = 'review_pending'
+        message = '报告已生成；交付或因果关联仍待补充/复核，不等于接口失败。'
+    else:
+        phase, message = 'completed', '报告已生成，待人工复核。'
     report_progress(directory, phase,
                     f'诊断结束：{report_path}；' + message,
                     report=str(report_path))
@@ -2143,7 +2226,7 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
     if auto_path.is_file():
         previous = load(auto_path)
         if previous.get('status') != 'running':
-            write_json(auto_path, dict(previous, status='incomplete' if review_pending else
+            write_json(auto_path, dict(previous, status='incomplete' if warning or review_pending else
                        'failed' if failed else 'completed', report=str(report_path), summary=summary,
                        time=time.time(), updated_by='manual_diagnose'))
     return int(failed or (review_pending and not managed))
@@ -2473,7 +2556,14 @@ def prepare_batches(config, run_id):
     return root
 
 
-def current_batch(root, index, results_root):
+def batch_finished(summary):
+    # A fully accounted CI batch may contain findings. Keep ok for the PASS verdict.
+    return (summary['total'] > 0 and not summary['errors'] and not summary['infrastructure_errors']
+            and not summary['missing'] and min(summary['passed'], summary['failed'], summary['input_errors']) >= 0
+            and summary['passed'] + summary['failed'] + summary['input_errors'] == summary['total'])
+
+
+def current_batch(root, index, results_root, *, ci=False):
     root = Path(root).resolve()
     if root.parent != Path(results_root).resolve():
         raise ValueError('batch root must be directly under configured shared results')
@@ -2488,8 +2578,9 @@ def current_batch(root, index, results_root):
         raise ValueError('batch index outside plan')
     if index:
         previous = Path(state['batches'][index - 1]['run_dir']) / 'summary.json'
-        if not load(previous)['ok']:
-            raise ValueError('previous batch has not passed')
+        summary = load(previous)
+        if not (batch_finished(summary) if ci else summary['ok']):
+            raise ValueError('previous batch is not ready for continuation')
     entry = state['batches'][index]
     directory = Path(entry['run_dir'])
     if directory.parent != root or digest(directory / 'seal.json') != entry['seal_sha256']:
@@ -2576,13 +2667,16 @@ def failure_limit(config):
     value = config.get('queue', {}).get('stop_after_failures', 0)
     if type(value) is not int or value < 0:
         raise ValueError('queue.stop_after_failures must be a nonnegative integer')
-    return value
+    # Worker-local --num can be zero even when the global manifest is bounded.
+    return 0 if config.get('execution', {}).get('limit', 0) else value
 
 
 def queue_config(config, selection, total, seed):
     config = copy.deepcopy(config)
     config['servers'] = [dict(name='queue-worker', kind='epyc', labels=['self-hosted', 'epyc'])]
     config['execution'].update(selection=selection, limit=total, selection_seed=seed, minimum_servers=1)
+    if config['execution'].get('diff', True) and not config.get('external_emu', {}).get('enabled'):
+        config['execution']['crosscheck_diff'] = True
     resolve_simulation(config)
     return validate(config)
 
@@ -2728,7 +2822,7 @@ class SharedQueue:
             raise RuntimeError('claim already has a terminal result')
         record = archive_failure_logs(self.config, record, destination)
         atomic_json(destination / 'result.json', dict(record, hostname=owner['hostname'], session=owner['session']))
-        if self.failure_limit and record['status'] not in ['pass', 'interrupted']:
+        if self.failure_limit and self_check_status(record, record.get('no_diff')) == 'failed':
             failures = self.directory / 'failure-count'
             failures.mkdir(exist_ok=True)
             (failures / entry['id']).mkdir(exist_ok=True)
@@ -2736,14 +2830,15 @@ class SharedQueue:
             if count >= self.failure_limit and not self.stopped():
                 atomic_json(self.directory / 'stop-after-failures.json', dict(
                     reason='failure_limit', limit=self.failure_limit, failed=count, time=time.time()))
-                print(f'全局非 PASS 已达停止阈值 {self.failure_limit}；停止领取新用例，'
+                print(f'全局自检失败已达停止阈值 {self.failure_limit}；停止领取新用例，'
                       '等待在途测试结束后自动重放和 AI 诊断。', flush=True)
 
     def stopped(self):
-        return (self.directory / 'stop-after-failures.json').is_file()
+        return bool(self.failure_limit) and (self.directory / 'stop-after-failures.json').is_file()
 
     def status(self, *, failures=None):
-        counts = dict(total=len(self.entries), pending=0, unfinished=0, passed=0, failed=0, infrastructure_errors=0)
+        counts = dict(total=len(self.entries), pending=0, unfinished=0, passed=0, failed=0,
+                      self_check_failed=0, diff_only=0, infrastructure_errors=0)
         instruction_counts = []
         elapsed = 0
         for entry in self.entries:
@@ -2768,9 +2863,14 @@ class SharedQueue:
                             attempt['instructions'] >= instruction_cap(self.config)) for attempt in attempts):
                         raise RuntimeError('instruction-limited case cannot PASS')
                 if not passed and failures is not None:
-                    failures.append({key: record.get(key) for key in ('id', 'path', 'status', 'evidence')})
+                    failures.append({key: record.get(key) for key in
+                                     ('id', 'path', 'status', 'evidence', 'seed', 'input_sha256', 'no_diff')})
                 counts['passed' if passed else 'failed'] += 1
-                counts['infrastructure_errors'] += execution_error(record)
+                check = record.get('no_diff')
+                outcome = self_check_status(record, check)
+                counts['self_check_failed'] += outcome == 'failed'
+                counts['diff_only'] += outcome == 'pass'
+                counts['infrastructure_errors'] += case_execution_error(record)
                 elapsed += record['elapsed_seconds']
                 instruction_counts.append(case_counters(record)['instructions'])
         complete = counts['pending'] == 0 and counts['unfinished'] == 0
@@ -2816,15 +2916,14 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
     peak_active = 0
     case_count = min(number or len(queue.entries), len(queue.entries))
     workers = worker_count(case_count, slots)
+    checks = dict(diff_only=0, self_check_failed=0, stop_after_failures=queue.failure_limit)
     session_record = dict(owner, requested=number, slots=slots, started_at=time.time())
     atomic_json(output / 'started.json', session_record)
     print(f'host={hostname} queue={queue.directory} num={number or "ALL"} concurrency={slots or "auto"}', flush=True)
     with HostLock(config['paths']['scratch']):
         scratch.mkdir(parents=True)
         try:
-            artifact_files = [('emu', 'emu')]
-            if config['execution'].get('diff', True):
-                artifact_files.append(('nemu', 'nemu.so'))
+            artifact_files = simulation_files(config)
             disk.check(sum(Path(config['paths'][key]).stat().st_size for key, _ in artifact_files))
             for key, local_name in artifact_files:
                 shutil.copy2(config['paths'][key], scratch / local_name)
@@ -2865,7 +2964,8 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
                                     exhausted = True
                                     break
                                 claimed += 1
-                                future = executor.submit(run_case, config, entry, slot, scratch, session)
+                                future = executor.submit(run_checked_case, config, entry, slot, scratch, session,
+                                                         queue.directory, queue.artifacts)
                                 active[future] = (entry, slot)
                                 peak_active = max(peak_active, len(active))
                                 stalled = time.monotonic()
@@ -2886,8 +2986,11 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
                         queue.finish(entry, owner, record)
                         completed += 1
                         failed += record['status'] != 'pass'
-                        infrastructure_errors += execution_error(record)
-                        save_progress(output, completed, failed)
+                        infrastructure_errors += case_execution_error(record)
+                        outcome = self_check_status(record, record.get('no_diff'))
+                        checks['diff_only'] += outcome == 'pass'
+                        checks['self_check_failed'] += outcome == 'failed'
+                        save_progress(output, completed, failed, **checks)
                         stalled = time.monotonic()
                         print(f'{hostname}: {completed}/{number or "ALL"} {entry["path"]} {record["status"]} '
                               f'PASS={completed - failed} non-PASS={failed}', flush=True)
@@ -2947,7 +3050,7 @@ def add_queue_commands(commands):
     start.add_argument('--selection', choices=['all', 'smallest', 'random'])
     start.add_argument('--selection-seed', type=nonnegative)
     start.add_argument('--stop-after-failures', type=nonnegative,
-                       help='stop global claims after N non-PASS cases (excluding interruptions); 0 disables')
+                       help='only for global --total 0: stop claims after N failed self-checks; 0 disables')
     status = commands.add_parser('queue-status', help='reconcile a shared queue without starting simulations')
     status.add_argument('--config', default=default)
     location = status.add_mutually_exclusive_group()
@@ -2996,20 +3099,21 @@ def auto_diagnose(queue, hostname, replay_slots=0, ai_slots=DEFAULT_AI_SLOTS):
             result = diagnose(queue.directory, allow_incomplete=partial, replay_slots=replay_slots, ai_slots=ai_slots)
             incomplete = False
             report_path = queue.directory / ('diagnosis.partial.json' if partial else 'diagnosis.json')
-            if result and report_path.is_file():
-                report = load(report_path)
+            report = load(report_path) if report_path.is_file() else {}
+            warning = not result and report.get('summary', {}).get('model_failed', 0)
+            if result and report:
                 incomplete = (not any('error' in item for item in report.get('groups', [])) and
                               report.get('delivery', {}).get('complete') is False)
-            state = dict(status=('incomplete' if incomplete else 'failed') if result else 'completed',
+            state = dict(status='incomplete' if warning or incomplete else 'failed' if result else 'completed',
                          hostname=hostname, time=time.time(),
                          report=str(report_path))
             atomic_json(state_path, state)
-            if not result:
+            if state['status'] == 'completed':
                 atomic_json(marker, state)
-            label = '建议已生成，但证据交付不完整（不等于 AI 接口失败）' if incomplete else '失败' if result else '完成'
+            label = ('部分分析失败，可续诊' if warning else '建议已生成，但证据交付不完整（不等于 AI 接口失败）'
+                     if incomplete else '失败' if result else '完成')
             print(f'AI 自动诊断{label}：{state["report"]}', flush=True)
-            if report_path.is_file():
-                report = load(report_path)
+            if report:
                 groups = report.get('groups', [])
                 generated = sum(bool(item.get('diagnosis')) and 'error' not in item for item in groups)
                 requests_failed = sum((item.get('evidence_bundle') or {}).get('status') == 'request_failed'
@@ -3034,12 +3138,12 @@ def print_status(directory):
     return 0 if status['ok'] else 1
 
 
-def save_progress(output, completed, failed):
+def save_progress(output, completed, failed, **checks):
     # One writer per session/shard. Publish only after the individual result.
-    write_json(output / 'progress.json', dict(passed=completed - failed, failed=failed))
+    write_json(output / 'progress.json', dict(passed=completed - failed, failed=failed, **checks))
 
 
-def progress_counts(directory):
+def progress_counts(directory, checks=None):
     directory = Path(directory)
     if (directory / 'batches.json').is_file():
         batches = load(directory / 'batches.json')
@@ -3064,6 +3168,10 @@ def progress_counts(directory):
     else:
         raise ValueError(f'尚未生成测试清单，请检查 {directory / "ci.log"}')
     counts = [load(path) for path in snapshots]
+    if checks is not None and counts and all('self_check_failed' in row for row in counts):
+        checks.update(diff_only=sum(row['diff_only'] for row in counts),
+                      self_check_failed=sum(row['self_check_failed'] for row in counts),
+                      stop_after_failures=counts[0]['stop_after_failures'])
     return total, sum(row['passed'] for row in counts), sum(row['failed'] for row in counts)
 
 
@@ -3179,7 +3287,8 @@ def show_progress(arguments):
     if ((directory / 'ci.log').is_file() and not (state_directory(directory) / 'ready.json').is_file()
             and not (directory / 'seal.json').is_file() and not (directory / 'batches.json').is_file()):
         return ci_progress(directory)
-    total, passed, failed = progress_counts(directory)
+    checks = {}
+    total, passed, failed = progress_counts(directory, checks)
     progress = state_directory(active) / 'diagnosis-progress.json'
     details = load(progress) if progress.is_file() else {}
     phase = details.get('phase')
@@ -3187,6 +3296,9 @@ def show_progress(arguments):
     prefix = '原测 ' if phase else ''
     print(f'阶段={label}  {prefix}PASS={passed}  non-PASS={failed}  已完成={passed + failed}/{total}  '
           f'未完成={total - passed - failed}')
+    if checks:
+        threshold = checks['stop_after_failures'] or '关闭'
+        print(f"仅 Diff 失败={checks['diff_only']}  自检失败={checks['self_check_failed']}  停止阈值={threshold}")
     if details.get('message'):
         print(details['message'])
     return 0

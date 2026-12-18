@@ -1536,6 +1536,47 @@ b0 inst
             with self.assertRaises(ValueError):
                 json.loads(ai_adapter.model_response(action + suffix))
 
+    def test_action_noise_preserves_exact_nested_json(self):
+        action = json.dumps(dict(action='waveform', signals=['top[3]'], window=dict(start=1, end=8),
+                                 reason='检查带引号的 "} 和 { 字符'), ensure_ascii=False, indent=2)
+        for suffix in (' smh?', ' Here?', ' fragment', '片段', '综合?', '\u2063', '\u2063?', '\ue61f?', 'ݟ?🤣?', '桜',
+                       ' my output?only json.', '|im_end|assistant_thoughts? small.', '\x7f'):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(ai_adapter.model_response(action + suffix), action)
+        self.assertEqual(ai_adapter.model_response('我先核对输入。' + action + ' smh?'), action)
+        self.assertEqual(ai_adapter.model_response('```json\n' + action + ' smh?\n```'), action)
+        self.assertEqual(ai_adapter.model_response(DIAGNOSIS + ' smh?'), DIAGNOSIS + ' smh?')
+
+    def test_action_noise_never_hides_another_value_or_truncation(self):
+        action = '{"action":"read","path":"example"}'
+        for extra in [action, '[]', '"word"', 'true', 'false', 'null', '-1', 'NaN', 'Infinity', '{',
+                      ' smh?' + action, '\u2063' + action, '\n# 错误现象', ' xyz\n日志', ' ?' * 33]:
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                json.loads(ai_adapter.model_response(action + ' ' + extra))
+        for broken in [action[:-1] + ' smh?', '{"action":} smh?', '{"query":"read"} smh?']:
+            with self.assertRaises(ValueError):
+                json.loads(ai_adapter.model_response(broken))
+
+    def test_action_noise_does_not_consume_retry_or_pollute_history(self):
+        reply = self.tool_reply('flush')
+        content = reply['choices'][0]['message']['content']
+        reply['choices'][0]['message']['content'] += ' smh?'
+        self.request.side_effect = [reply, self.response]
+        with patch.object(ai_adapter, 'source_action', return_value=dict(matches=[])) as tool:
+            result = self.diagnose()
+        tool.assert_called_once()
+        self.assertEqual(self.request.call_count, 2)
+        self.assertEqual(result['protocol_repairs'], [])
+        self.assertEqual(json.loads(self.request.call_args.args[1])['messages'][-2]['content'], content)
+
+    def test_action_noise_does_not_bypass_action_validation(self):
+        invalid = dict(choices=[dict(message=dict(content='{"action":"unknown"} smh?'))])
+        self.request.side_effect = [invalid, self.response]
+        with patch.object(ai_adapter, 'tool_action') as tool:
+            result = self.diagnose()
+        tool.assert_not_called()
+        self.assertEqual(result['protocol_repairs'][0]['error'], 'invalid source action')
+
     def test_multiline_markdown_diagnosis_and_fenced_action_are_accepted(self):
         text = DIAGNOSIS.replace('未知，现有证据不足。', 'one\ntwo\nthree\nfour\nfive\nsix\nseven')
         markdown = text.replace('# 错误现象', '## **错误现象**').replace(

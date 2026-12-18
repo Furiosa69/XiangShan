@@ -1612,22 +1612,34 @@ def response_text(text):
 
 def model_response(text):
     text = response_text(text)
-    # Some responses append a DEL after the JSON object. Keep strict parsing of all other content.
-    if text.startswith('{') and text.endswith('}\x7f'):
-        text = text[:-1]
     action_start = re.match(r'^[^{}#]{1,500}。\s*(?=\{\s*"action"\s*:)', text)
     if action_start:
         text = text[action_start.end():]
     text = re.sub(r'^(?:我会|我将|我先|接下来我会)[^{}#。！？\n]{1,240}。\s*'
                   r'(?=(?:```(?:json|markdown)\s*)?(?:# 错误现象\s|\{\s*"action"\s*:))', '', text)
     text = response_text(text)
-    if text.startswith('{') and text.endswith('}"}'):
-        try:
-            action = json.loads(text[:-2])
-        except ValueError:
-            return text
-        if isinstance(action, dict) and action.get('action') == 'assess':
-            return text[:-2]
+    if not text.startswith('{'):
+        return text
+    # Decode the object boundary, never split on a brace inside a string or nested action.
+    try:
+        action, end = json.JSONDecoder().raw_decode(text)
+    except json.JSONDecodeError:
+        return text
+    tail = text[end:]
+    if not tail or not isinstance(action.get('action'), str):
+        return text
+    if tail == '"}' and action['action'] == 'assess':
+        return text[:end]
+    # Some providers append short fragments such as " smh?", U+2063 or DEL.
+    # Keep ambiguous replies intact for the normal strict parser and correction loop.
+    if len(tail) > 64 or re.search(r'[{}\[\]"\\`#:\r\n]', tail):
+        return text
+    if re.search(r'\d|\b(?:true|false|null|NaN|Infinity)\b', tail):
+        return text
+    # A bare ASCII word glued to the closing brace is ambiguous. Accept only
+    # separated text, punctuation, or non-ASCII fragments after the structural checks.
+    if tail == '\x7f' or tail.startswith((' ', '\t')) or not tail.isascii() or re.search(r'[?!.]', tail):
+        return text[:end]
     return text
 
 

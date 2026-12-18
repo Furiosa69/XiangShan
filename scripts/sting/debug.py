@@ -102,6 +102,7 @@ def check_resources(config, jobs):
     print(f'编译资源检查通过：编译并行度 {jobs}，上限 {ceiling}；'
           f'可用内存 {available / regression.GIB:.1f} GiB。'
           '编译不要求仿真专用空闲核；共享主机繁忙时编译可能变慢。', flush=True)
+    return jobs >= 2 and available >= (256 + settings['memory_reserve_gib']) * regression.GIB
 
 
 def trace_format(value, backend='verilator'):
@@ -219,11 +220,12 @@ def run(arguments):
         raise PermissionError(message)
     config.setdefault('queue', {})['compact_output'] = True
     config['queue']['output_name'] = regression.result_name(uuid.uuid4().hex[:8])
-    limit = getattr(arguments, 'stop_after_failures', 0)
-    config['queue']['stop_after_failures'] = limit
-    regression.failure_limit(config)
-    config['replay'].update(max_cases=min(arguments.num, 1000), total_timeout_seconds=7200,
-                            max_total_wave_mib=min(16384, arguments.num * config['replay']['max_wave_mib']))
+    config['execution']['limit'] = arguments.num
+    config['queue']['stop_after_failures'] = getattr(arguments, 'stop_after_failures', 0)
+    config['queue']['stop_after_failures'] = regression.failure_limit(config)
+    replay_cases = min(arguments.num or 1000, 1000)
+    config['replay'].update(max_cases=replay_cases, total_timeout_seconds=7200,
+                            max_total_wave_mib=min(16384, replay_cases * config['replay']['max_wave_mib']))
     token = f'debug-{time.strftime("%Y%m%d-%H%M%S")}-{uuid.uuid4().hex[:8]}'
     path = STATE / (token + '.json')
     regression.write_json(path, config)
@@ -262,14 +264,14 @@ def main():
     commands.add_parser('seal').add_argument('--workspace', type=Path)
     start = commands.add_parser('run')
     start.add_argument('--backend', choices=['verilator', 'gsim'])
-    start.add_argument('--num', type=regression.positive, default=5)
+    start.add_argument('--num', type=regression.nonnegative, default=5, help='global case count, 0 for the full filelist')
     regression.add_slots_argument(start)
     regression.add_slots_argument(start, replay=True)
     regression.add_ai_slots_argument(start)
     start.add_argument('--selection', choices=['smallest', 'random'])
     start.add_argument('--selection-seed', type=regression.nonnegative, default=1)
     start.add_argument('--stop-after-failures', type=regression.nonnegative, default=0,
-                       help='stop new tests after N non-PASS cases, then replay and diagnose; 0 disables')
+                       help='only for --num 0: stop claims after N failed self-checks; 0 disables')
     start.add_argument('--diagnose-only', action='store_true')
     start.add_argument('--reuse-replay', action='store_true',
                        help='with --diagnose-only, verify saved waves and never start an EMU')
@@ -2740,8 +2742,8 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         execution = config.get('execution', {})
         facts['shared_case'] = str((public / 'failures' / target.name).absolute())
         facts['diff_enabled'] = execution.get('diff', True)
-        if record['id'] in checks:
-            facts['no_diff'] = checks[record['id']]
+        if check := record.get('no_diff') or checks.get(record['id']):
+            facts['no_diff'] = check
         facts['limits'] = dict(ram_bytes=execution.get('memory_bytes', '未知'),
                                instructions=execution.get('instr_cap', execution.get('max_instr', '未知')),
                                seconds=execution.get('timeout_seconds', '未知'))
@@ -2784,10 +2786,12 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
             (target / 'waveform-unavailable.md').write_text(ai_adapter.redact(
                 '本例没有可交付的对应波形：' + wave_error + '\n需要同一输入哈希、seed、EMU/NEMU 身份'
                 '和明确后端/线程的有界复现；不能用其它用例的波形替代。\n', secret))
-        execution_complete = (facts['reproduction']['status'] != 'incomplete' and (logs_only or available)
-                              and 'error' not in diagnosis and bool(diagnosis.get('diagnosis'))
-                              and diagnosis.get('scope') == 'case' and config['ai'].get('enabled', False)
-                              and inspected)
+        artifacts_ready = facts['reproduction']['status'] != 'incomplete' and (logs_only or available)
+        case_analysis = diagnosis.get('scope') == 'case' and config['ai'].get('enabled', False)
+        execution_complete = (artifacts_ready and case_analysis and 'error' not in diagnosis
+                              and bool(diagnosis.get('diagnosis')) and inspected)
+        ci_delivery_complete = execution_complete or (
+            artifacts_ready and case_analysis and regression.model_failure(diagnosis))
         return dict(id=record['id'], path=record['path'], status=record['status'],
                     directory=str(target), waveform_status=facts['waveform_status'],
                     analysis_status='case_analysis' if diagnosis.get('scope') == 'case' else 'group_or_unavailable',
@@ -2795,7 +2799,8 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
                     causal_chain_complete=assessment.get('causal_chain_complete', False),
                     diagnosis_generated=bool(diagnosis.get('diagnosis')),
                     facts=facts,
-                    execution_complete=execution_complete, complete=execution_complete and causal_complete)
+                    execution_complete=execution_complete, ci_delivery_complete=ci_delivery_complete,
+                    complete=execution_complete and causal_complete)
 
     def update_index():
         entries = [ready[key] for key in cases if key in ready]
@@ -2845,7 +2850,8 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         readme = publish(public, root, entries, complete, snapshot or {}, secret, floor)
     return dict(root=str(root), index=str(root / 'index.json'), readme=str(readme),
                 cases=str(public / 'failures'), nonpass_count=len(entries), complete=complete,
-                execution_complete=execution_complete)
+                execution_complete=execution_complete,
+                ci_delivery_complete=drained and all(entry['ci_delivery_complete'] for entry in entries))
 
 
 def organize(directory):
@@ -3066,7 +3072,8 @@ def static_ci(action):
                 if index != 0:
                     raise ValueError('new full regression must start at batch 0')
                 root = str(regression.prepare_batches(config, 'full-' + os.environ['GITHUB_RUN_ID'] + '-' + os.environ['GITHUB_RUN_ATTEMPT']))
-            root_path, state, directory, frozen = regression.current_batch(root, index, config['paths']['results'])
+            root_path, state, directory, frozen = regression.current_batch(
+                root, index, config['paths']['results'], ci=managed)
             if frozen['servers'] != config['servers']:
                 raise ValueError('server configuration changed since full planning')
             ci_output('root', root_path.name if managed else str(root_path))
@@ -3107,7 +3114,8 @@ def static_ci(action):
                 regression.aggregate_batches(root)
             raise
         if managed:
-            status = count_summary(directory, 'success' if diagnosed else 'failure', batch=result)
+            worker = os.environ.get('STING_WORKER_RESULT', 'success')
+            status = count_summary(directory, worker if diagnosed else 'failure', batch=result)
         if root:
             aggregate = regression.aggregate_batches(root)
             if int(os.environ.get('STING_BATCH_INDEX', '0')) == 0:
@@ -3118,11 +3126,13 @@ def static_ci(action):
                     concurrency_utilization=result['concurrency_utilization'],
                     note='observed first-batch throughput; frozen conservative batch sizes remain bounded',
                     summarized_batches=aggregate['finished_batches']))
-        if managed and status not in CI_COMPLETED:
+        if managed:
+            if status == 'cancelled':
+                return 0
+            if status not in CI_COMPLETED or not regression.batch_finished(result):
+                return 1
+        elif not result['ok'] or not diagnosed:
             return 1
-        if not result['ok'] or not diagnosed:
-            # Keep the full-run gate: findings stop continuation even when the CI job succeeded.
-            return 0 if managed else 1
         next_index = os.environ.get('STING_NEXT_INDEX')
         if root and next_index:
             payload = dict(ref=os.environ['GITHUB_REF_NAME'], inputs=dict(
@@ -3260,6 +3270,7 @@ def runtime_config(settings, root, commit, arguments):
     config['simulation'] = dict(backend=backend, threads=1 if backend == 'gsim' else 'auto', build_profile=profile)
     config['queue'] = dict(name='tests', compact_output=True, filelist='filelist.txt',
                            initialization_timeout_seconds=300, stop_after_failures=arguments.stop_after_failures)
+    config['queue']['stop_after_failures'] = regression.failure_limit(config)
     config['queue']['output_name'] = public.name
     config['ai'].update(enabled=True, auto_diagnose=False, controller_hostname='',
                         request_timeout_seconds=None, timeout_seconds=None,
@@ -3271,7 +3282,7 @@ def runtime_config(settings, root, commit, arguments):
     config['staging']['failure_log_bytes'] = config['execution']['max_log_mib'] * 1024 * 1024
     config['replay'].update(enabled=arguments.trace, profiles={backend: profile},
                             mode='window' if backend == 'gsim' else 'auto',
-                            max_cases=min(arguments.num, 1000),
+                            max_cases=min(arguments.num or 1000, 1000),
                             total_timeout_seconds=None, max_total_wave_mib=1280)
     return regression.validate(config)
 
@@ -3563,10 +3574,11 @@ def build_phase(arguments, phase, detail):
 
 
 def native_make(settings, root, arguments, component):
-    build_phase(arguments, '编译', component if component == 'NEMU' else f'EMU ({arguments.backend})')
+    if component == 'NEMU':
+        build_phase(arguments, '编译', component)
     environment = os.environ.copy()
     for key in ('SUB2API_API_KEY', 'STING_API_KEY_FILE', 'GH_TOKEN', 'GITHUB_TOKEN', 'GITHUB_OUTPUT',
-                'GITHUB_STEP_SUMMARY', 'NOOP_HOME', 'NEMU_HOME'):
+                'GITHUB_STEP_SUMMARY', 'NOOP_HOME', 'NEMU_HOME', 'STING_DUT_ROOT', 'STING_NEMU_ROOT'):
         environment.pop(key, None)
     # Cached EMUs load the independently built reference at runtime via --diff.
     for project, key in [('XiangShan', 'NOOP_HOME'), ('NEMU', 'NEMU_HOME')]:
@@ -3580,14 +3592,44 @@ def native_make(settings, root, arguments, component):
         commands = [['make', settings['nemu_config']], ['make', jobs]]
     else:
         gsim = arguments.backend == 'gsim'
-        commands = [['make', 'gsim' if gsim else 'emu', f'CONFIG={arguments.xs_config}', f'GSIM={int(gsim)}',
-                     f'EMU_THREADS={1 if gsim else arguments.threads}',
+        # NO_DIFF=1 removes trap detection. Both models must retain it for HIT GOOD TRAP.
+        commands = [['make', 'gsim' if gsim else 'emu', 'NO_DIFF=0', f'CONFIG={arguments.xs_config}',
+                     f'GSIM={int(gsim)}', f'EMU_THREADS={1 if gsim else arguments.threads}',
                      'EMU_TRACE=fst' if arguments.trace else 'EMU_TRACE=0', jobs]]
     for command in commands:
         subprocess.run(command, cwd=root / component, env=environment, check=True)
 
 
-def build_component(cache, inputs, settings, arguments, objects, commit, seed):
+def compile_models(settings, models, parallel, *, build_reference=False):
+    # Only make runs concurrently. Source binding and profile sealing use process-global state.
+    if not models:
+        return
+    for bundle, args, config in models:
+        bind_sources(bundle)
+        regression.write_json(bundle / 'before.json', source_snapshot(config))
+    if build_reference:
+        native_make(settings, models[0][0], models[0][1], 'NEMU')
+    jobs = settings['compiler_jobs']
+    workers = min(len(models), jobs) if parallel else 1
+    modes = ' + '.join('Diff（带波形）' if args.trace else 'No-Diff（无波形）' for _, args, _ in models)
+    build_phase(models[0][1], '编译', f'EMU ({models[0][1].backend}) {modes}，并行构建数 {workers}')
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = []
+        for index, (bundle, args, _) in enumerate(models):
+            share = jobs // workers + int(index < jobs % workers)
+            futures.append(pool.submit(native_make, dict(settings, compiler_jobs=share), bundle, args, 'XiangShan'))
+        for future in futures:
+            future.result()
+    for bundle, args, config in models:
+        bind_sources(bundle)
+        profile = seal_profile(config, bundle / 'before.json', config['paths']['emu'], args.backend,
+                               'fst' if args.trace else None, bundle / 'profile.json',
+                               bundle / 'XiangShan/build' / f'{args.backend}-compile')
+        if profile['threads'] != (1 if args.backend == 'gsim' else args.threads):
+            raise ValueError('built EMU thread count differs from requested count')
+
+
+def prepare_component(cache, inputs, settings, arguments, objects, commit, seed):
     # A generation has a permanent path because the sealed profile contains
     # absolute source paths. Only publish its index after successful validation.
     bundle = cache / 'builds' / uuid.uuid4().hex
@@ -3612,16 +3654,12 @@ def build_component(cache, inputs, settings, arguments, objects, commit, seed):
         if not binary.stat().st_size:
             raise ValueError('empty NEMU library')
         identity['sha256'] = regression.digest(binary)
-    else:
-        bind_sources(bundle)
-        config = runtime_config(settings, bundle, commit, arguments)
-        regression.write_json(bundle / 'before.json', source_snapshot(config))
-        native_make(settings, bundle, arguments, name)
-        profile = seal_profile(config, bundle / 'before.json', config['paths']['emu'], arguments.backend,
-                               'fst' if arguments.trace else None, bundle / 'profile.json',
-                               path / f'build/{arguments.backend}-compile')
-        if profile['threads'] != inputs['threads']:
-            raise ValueError('built EMU thread count differs from requested count')
+    return bundle, identity
+
+
+def publish_component(cache, bundle, identity):
+    inputs = identity['inputs']
+    if inputs['component'] == 'XiangShan':
         identity['sha256'] = regression.digest(bundle / 'profile.json')
     regression.write_json(bundle / 'identity.json', identity)
     regression.write_json(cache / (cache_key(inputs) + '.json'), dict(
@@ -3641,17 +3679,45 @@ def prepare_cached_build(settings, arguments, cache, root):
                threads=1 if arguments.backend == 'gsim' else arguments.threads, toolchain=toolchain(arguments.backend))
     model = cached_component(cache, emu, settings, arguments)
     reference = cached_component(cache, nemu, settings, arguments)
-    for name, entry, params in [('EMU', model, emu), ('NEMU', reference, nemu)]:
+    # A trace-disabled primary already provides the exact self-check binary.
+    plain_args = copy.copy(arguments)
+    plain_args.trace = False
+    plain_inputs = dict(emu, trace=False)
+    plain = cached_component(cache, plain_inputs, settings, plain_args) if arguments.trace else model
+    commit = (model or plain)[1]['commit'] if model or plain else dut_sha
+    if plain and plain[1]['commit'] != commit:
+        plain = None
+    for name, entry, params in [('EMU', model, emu), ('No-Diff EMU', plain, plain_inputs), ('NEMU', reference, nemu)]:
         print(f'[cache] {name} {"HIT" if entry else "MISS"} {cache_key(params)[:12]}', flush=True)
-    if not model or not reference:
+    parallel = False
+    if not model or not reference or not plain:
         Path(settings['scratch']).mkdir(parents=True, exist_ok=True)
-        check_resources(runtime_config(settings, root, dut_sha, arguments), settings['compiler_jobs'])
+        parallel = check_resources(runtime_config(settings, root, dut_sha, arguments), settings['compiler_jobs'])
     if not reference:
         objects = git_objects(cache, settings['nemu_repository'], nemu_sha, [seed / 'NEMU'])
-        ref, library = build_component(cache, nemu, settings, arguments, objects, nemu_sha, seed / 'NEMU')
+        ref, library = publish_component(cache, *prepare_component(
+            cache, nemu, settings, arguments, objects, nemu_sha, seed / 'NEMU'))
     else:
         ref, library = reference
-    bundle, xs = model or build_component(cache, emu, settings, arguments, dut, dut_sha, seed / 'XiangShan')
+    # Check out pinned submodules serially to avoid concurrent writes to shared Git mirrors.
+    missing = []
+    if not model:
+        missing.append((emu, arguments))
+    if arguments.trace and not plain:
+        missing.append((plain_inputs, plain_args))
+    if missing and commit != dut_sha:
+        dut = git_objects(cache, repo, commit, [(model or plain)[0] / 'XiangShan'])
+    prepared, builds = {}, []
+    for inputs, args in missing:
+        target, identity = prepare_component(cache, inputs, settings, args, dut, commit, seed / 'XiangShan')
+        prepared[args.trace] = (target, identity)
+        builds.append((target, args, runtime_config(settings, target, commit, args)))
+    compile_models(settings, builds, parallel)
+    for target, identity in prepared.values():
+        publish_component(cache, target, identity)
+    bundle, xs = model or prepared[arguments.trace]
+    if arguments.trace:
+        (root / 'no-diff').symlink_to((plain or prepared[False])[0])
     (root / 'XiangShan').symlink_to(bundle / 'XiangShan')
     (root / 'NEMU').symlink_to(ref / 'NEMU')
     (root / 'before.json').symlink_to(bundle / 'before.json')
@@ -3671,6 +3737,7 @@ def prepare_cached_build(settings, arguments, cache, root):
     return dict(requested_dut_commit=dut_sha, dut_commit=xs['commit'], nemu_commit=nemu_sha,
                 dut_submodules=xs['submodules'], nemu_submodules=library['submodules'],
                 nemu_config=settings['nemu_config'], cache_key=cache_key(emu), cache_hit=bool(model),
+                no_diff_cache_key=cache_key(plain_inputs), no_diff_cache_hit=bool(plain),
                 nemu_dependencies=nemu['dependencies'], nemu_cache_key=cache_key(nemu), nemu_cache_hit=bool(reference),
                 build_framework_commit=xs['framework_commit'], nemu_sha256=library['sha256'])
 
@@ -3821,9 +3888,17 @@ def build(arguments):
         identity = compile_checkout(settings, root, arguments)
     build_phase(arguments, '测试准备', '校验产物并生成测试清单')
     config = runtime_config(settings, root, identity['dut_commit'], arguments)
+    if arguments.trace:
+        plain = regression.load(root / 'no-diff/profile.json')
+        if (plain['dut'] != config['dut'] or plain['backend'] != arguments.backend or plain['format'] is not None
+                or plain['threads'] != (1 if arguments.backend == 'gsim' else arguments.threads)):
+            raise ValueError('No-Diff model does not match the primary build')
+        config['paths']['no_diff_emu'] = plain['emu']
     regression.write_json(root / 'config.json', config)
     identity['framework_commit'] = git(ROOT, 'rev-parse', 'HEAD')
     identity['artifacts'] = regression.artifact_info(config)
+    if arguments.trace and identity['artifacts']['no_diff_emu']['sha256'] != plain['emu_sha256']:
+        raise ValueError('No-Diff EMU changed before queue creation')
     if 'nemu_sha256' in identity:
         if identity['artifacts']['nemu']['sha256'] != identity['nemu_sha256']:
             raise ValueError('NEMU binary changed before queue creation')
@@ -3840,18 +3915,21 @@ def compile_checkout(settings, root, arguments):
     commit = git(root / 'XiangShan', 'rev-parse', 'HEAD')
     config = runtime_config(settings, root, commit, arguments)
     Path(settings['scratch']).mkdir(parents=True, exist_ok=True)
-    check_resources(config, settings['compiler_jobs'])
-    regression.write_json(root / 'before.json', source_snapshot(config))
+    parallel = check_resources(config, settings['compiler_jobs'])
     identity = dict(dut_commit=commit, nemu_commit=git(root / 'NEMU', 'rev-parse', 'HEAD'),
                     nemu_config=settings['nemu_config'], framework_commit=git(ROOT, 'rev-parse', 'HEAD'),
                     dut_submodules=git(root / 'XiangShan', 'submodule', 'status', '--recursive'),
                     nemu_submodules=git(root / 'NEMU', 'submodule', 'status', '--recursive'))
-    native_make(settings, root, arguments, 'NEMU')
-    native_make(settings, root, arguments, 'XiangShan')
-    backend = config['simulation']['backend']
-    seal_profile(config, root / 'before.json', config['paths']['emu'], backend,
-                        'fst' if arguments.trace else None, root / 'profile.json',
-                        root / f'XiangShan/build/{backend}-compile')
+    models = [(root, arguments, config)]
+    if arguments.trace:
+        target = root / 'no-diff'
+        shutil.copytree(root / 'XiangShan', target / 'XiangShan', symlinks=True)
+        (target / 'NEMU').symlink_to((root / 'NEMU').resolve())
+        plain_args = copy.copy(arguments)
+        plain_args.trace = False
+        models.append((target, plain_args, runtime_config(settings, target, commit, plain_args)))
+    compile_models(settings, models, parallel, build_reference=True)
+    bind_sources(root)
     return identity
 
 
@@ -3926,11 +4004,14 @@ CI_LABELS = {
 CI_COMPLETED = {'success', 'issues', 'threshold'}
 
 
-def ci_warning(failed, threshold):
+def ci_warning(failed, threshold, ai_failed=0):
     # Raw process output stays in ci.log. Only this fixed text and the count go to Actions.
     if os.environ.get('GITHUB_OUTPUT'):
         label = CI_LABELS['threshold' if threshold else 'issues']
-        ci_output('sting_warning', f'{label} · Non-PASS {int(failed)}')
+        message = f'{label} · Non-PASS {int(failed)}'
+        if ai_failed:
+            message += f' · AI analysis failed {ai_failed}'
+        ci_output('sting_warning', message)
 
 
 # The Actions page can be public. Only publish fixed labels, numbers and opaque case IDs.
@@ -3986,11 +4067,12 @@ def ci_case_detail(path, facts):
     retested = compiled and repair.get('returncode') is not None
     passed = retested and status == 'pass' and repair['returncode'] == 0
     return dict(category=category if category in CI_CATEGORIES else 'unknown', reason=CI_REASONS.get(reason),
-                differences=facts.get('differences'),
+                differences=facts.get('differences'), no_diff=facts.get('no_diff'),
+                diff_enabled=facts.get('diff_enabled', True),
                 ai_error=CI_AI_ERRORS.get(ai_status, 'AI 分析失败') if ai_failed else None,
                 wave='✅' if wave == 'captured' else '❌' if wave == 'unavailable' else '➖',
                 ai='❌' if ai_failed else '✅' if ai_ok else '➖',
-                confirmed='✅' if facts.get('classification_confirmed') is True else '⏳',
+                confirmed=facts.get('classification_confirmed') is True,
                 build='✅' if compiled else '❌' if build or status == 'build_failed' else '➖',
                 test='✅' if passed else '❌' if retested else '➖')
 
@@ -4029,13 +4111,38 @@ def ci_symptom(record, item):
             'interrupted': '运行中断', 'flaky': '多次执行结果不一致'}.get(record['status'], '原因待确认')
 
 
+def ci_self_checks(directory, cases, details):
+    # Cross-checks finish before AI analysis. Use them even when publication was interrupted.
+    path = regression.state_directory(directory) / 'no-diff.json'
+    try:
+        checks = regression.load(path) if path.is_file() and not path.is_symlink() else None
+    except (OSError, ValueError, RecursionError):
+        checks = None
+    results = {}
+    for key, record in cases.items():
+        item = details.get(key, {})
+        if record['status'] != 'failed':
+            continue
+        if item.get('diff_enabled') is False:
+            results[key] = 'failed'  # A targeted --no-diff run was already a self-check.
+            continue
+        check = record.get('no_diff')
+        if check is None:
+            check = checks.get(key) if isinstance(checks, dict) else item.get('no_diff')
+        outcome = regression.self_check_status(record, check)
+        if outcome:
+            results[key] = outcome
+    return results
+
+
 def ci_tables(directory, records, total, passed, failed):
     from collections import Counter
 
     cases = {r['id']: r for r in records if isinstance(r, dict) and r.get('status') != 'pass'
              and all(isinstance(r.get(k), str) for k in ('id', 'path', 'status'))}
     details = ci_case_details(directory, cases)
-    names, categories, stages = Counter(), Counter(), Counter()
+    checks = ci_self_checks(directory, cases, details)
+    names, stages = Counter(), Counter()
     rows = []
     for key, record in cases.items():
         item = details.get(key, {})
@@ -4049,30 +4156,33 @@ def ci_tables(directory, records, total, passed, failed):
         suffix = hashlib.sha256(key.encode()).hexdigest()[:10]
         case_id = name[1] if name else 'case-' + suffix
         names[case_id] += 1
-        categories[category] += 1
-        states = []
-        for stage in ('wave', 'ai', 'confirmed', 'build', 'test'):
-            state = item.get(stage, '⏳' if stage == 'confirmed' else '➖')
+        check = checks.get(key)
+        states = ['✅' if check == 'pass' else '❌' if check == 'failed' else '➖']
+        for stage in ('wave', 'ai', 'build', 'test'):
+            state = item.get(stage, '➖')
             stages[stage] += state == '✅'
             states.append(state)
         label = CI_CATEGORIES[category]
-        if item.get('confirmed') != '✅' and category in ('rtl', 'nemu'):
+        if check == 'pass' and not item.get('confirmed'):
+            label = CI_CATEGORIES['sting']
+        elif not item.get('confirmed') and category in ('rtl', 'nemu'):
             label = '疑似 ' + label
         rows.append((case_id, suffix, label, reason, *states))
 
-    categories['unknown'] += max(0, failed - len(rows))
-    counts = [total, passed, failed, *(categories[key] for key in CI_CATEGORIES)]
-    for stage in ('wave', 'ai', 'confirmed', 'test'):
+    # Counts partition original non-PASS cases. Diagnostic coverage still includes every one.
+    outcomes = Counter(checks.values())
+    counts = [total, passed, outcomes['pass'], outcomes['failed'], failed - len(checks)]
+    for stage in ('wave', 'ai', 'test'):
         counts.append(f'{stages[stage]}/{failed}' if failed else '➖')
 
     def line(cells):
         return '| ' + ' | '.join(map(str, cells)) + ' |\n'
 
-    lines = ['### 1. Overall Summary（整体测试情况）\n\n',
-             line(['测试总数', '🟢 PASS', '🔴 FAIL', *CI_CATEGORIES.values(), '波形采集', 'AI 分析成功',
-                   '根因确认', '修复复测通过']), line([':---:'] * len(counts)), line(counts),
-             '\n### 2. Failure Details（失败用例详情）\n\n',
-             line(['Case ID', '错误类型', '原因简述', '波形', 'AI 分析', '根因确认', '修复编译', '修复复测']),
+    lines = ['### 1. Overall Summary\n\n',
+             line(['测试总数', '🟢 PASS', '🟡 仅 Diff 失败', '🔴 FAIL（自检失败）', '待确认',
+                   '波形采集', 'AI 分析成功', '修复复测通过']), line([':---:'] * len(counts)), line(counts),
+             '\n### 2. Failure Details\n\n',
+             line(['Case ID', '错误类型', '原因简述', 'No-Diff', '波形', 'AI 分析', '修复编译', '修复复测']),
              line(['---'] * 3 + [':---:'] * 5)]
     if not rows:
         lines.append(line(['➖', '➖', '明细暂不可用' if failed else '无失败用例'] + ['➖'] * 5))
@@ -4087,8 +4197,9 @@ def ci_tables(directory, records, total, passed, failed):
         lines.append(entry)
     if len(rows) < failed:
         lines.append(f'\n有 {failed - len(rows)} 个失败用例缺少逐例记录。\n')
-    lines.append('\n✅ 成功　❌ 失败　⏳ 待确认　➖ 未执行或无记录\n')
-    return ''.join(lines)
+    lines.append('\n✅ 成功　❌ 失败　➖ 未执行或无记录\n')
+    ai_failed = sum(item['ai'] == '❌' for item in details.values())
+    return ''.join(lines), ai_failed
 
 
 def count_summary(directory, status, *, batch=None):
@@ -4101,7 +4212,7 @@ def count_summary(directory, status, *, batch=None):
         if batch is None and (regression.state_directory(directory) / 'ready.json').is_file():
             data = regression.SharedQueue(directory).status(failures=records if destination else None)
             threshold = (data['stop_reason'] == 'failure_limit' and data['stop_after_failures'] > 0
-                         and data['failed'] >= data['stop_after_failures'] and not data['unfinished'])
+                         and data['self_check_failed'] >= data['stop_after_failures'] and not data['unfinished'])
         elif batch is not None:
             data = batch
         elif (Path(directory) / 'seal.json').is_file():
@@ -4126,16 +4237,19 @@ def count_summary(directory, status, *, batch=None):
             status = 'incomplete'
     if status not in CI_LABELS:
         status = 'incomplete'
+    ai_failed = 0
     if destination:
         with open(destination, 'a') as output:
             output.write(f'## STING · {CI_LABELS[status]}\n\n')
             if counts is None:
                 output.write('Counts unavailable\n')
             else:
-                output.write(f'Pending {int(pending)}\n\n')
-                output.write(ci_tables(directory, records, *counts))
+                tables, ai_failed = ci_tables(directory, records, *counts)
+                warning = f' · AI analysis failed {ai_failed}' if ai_failed else ''
+                output.write(f'Pending {int(pending)}{warning}\n\n')
+                output.write(tables)
     if status in ('issues', 'threshold'):
-        ci_warning(failed, threshold)
+        ci_warning(failed, threshold, ai_failed)
     return status
 
 
@@ -4175,7 +4289,7 @@ def ci_arguments(parser):
     build_parser.add_argument('--backend', choices=['verilator', 'gsim'], default='verilator')
     build_parser.add_argument('--threads', type=regression.positive, default=8)
     build_parser.add_argument('--trace', action='store_true')
-    build_parser.add_argument('--num', type=regression.positive, default=10)
+    build_parser.add_argument('--num', type=regression.nonnegative, default=10)
     regression.add_slots_argument(build_parser)
     regression.add_slots_argument(build_parser, replay=True)
     build_parser.add_argument('--selection', choices=['random', 'smallest'], default='random')

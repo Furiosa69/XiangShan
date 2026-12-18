@@ -241,6 +241,7 @@ jobs:
           STING_REPLAY_SLOTS: ${{ inputs.replay_slots }}
           STING_RUN_DIR: ${{ needs.plan.outputs.run_dir }}
           STING_BATCH_ROOT: ${{ needs.plan.outputs.root }}
+          STING_WORKER_RESULT: ${{ needs.run.result }}
           STING_NEXT_INDEX: ${{ needs.plan.outputs.next_index }}
           STING_BATCH_INDEX: ${{ needs.plan.outputs.index }}
           STING_FRAMEWORK_REF: ${{ inputs.framework_ref || github.sha }}

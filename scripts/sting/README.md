@@ -59,7 +59,7 @@ python3 scripts/sting/debug.py targeted --backend gsim \
 ### regression.py 使用方法
 
 多机回归时，各主机使用相同的配置、用例库、共享结果目录和队列名。在每台主机上执行 `start`，在任一主机上执行 `queue-status` 查看进度。
-`--total` 指定队列总用例数，`--num` 限制本机本次领取的用例数。各主机可独立设置 `--slots`，诊断主机可设置 `--replay-slots`。
+`--total` 指定队列总用例数，`--num` 限制本机本次领取的用例数。仅在全局 `--total 0` 时启用 `--stop-after-failures`。各主机可独立设置 `--slots`，诊断主机可设置 `--replay-slots`。
 
 ```shell
 python3 scripts/sting/regression.py start --queue batch01 --total 20 --num 10 --selection smallest
@@ -102,7 +102,8 @@ env -u SUB2API_API_KEY ./run.sh
 
 - `servers` 填写一个或多个在线 Runner 的短主机名，以逗号分隔，例如 `worker-a,worker-b`。留空时使用仓库变量 `STING_SERVERS`。
 - `build_host` 和 `diagnosis_host` 必须来自上述列表。编译默认使用第一台，诊断默认使用编译主机。单机只需填写 `servers`。
-- 设置 `num=2`、`selection=smallest` 运行最小的两个用例。
+- 设置 `num=2`、`selection=smallest` 运行最小的两个用例。指定正数 `num` 时，非 PASS 数量不影响后续领取。
+- 设置 `num=0` 读取整个用例清单。仅此模式使用 `stop_after_failures`，默认全局累计 5 个差分失败且自检仍失败的用例后停止领取，已领取的用例继续完成原测和自检。自检通过、超时、未完成或执行环境异常均不计入阈值。设为 `0` 可关闭阈值。
 - **STING Regression** 的 `nightly` 复用上述流程。静态分片模式需在本地配置中补充 `paths.emu`、`paths.nemu` 和对应的 `dut.commit`。定向测试在诊断主机上执行，按需配置 `ci.dramsim3_ini`。
 
 在诊断节点的仓库根目录执行以下命令，检查本机标签、密钥文件、调试规则及共享目录。此命令不发起模型请求。
@@ -119,7 +120,7 @@ STING_CI=1 STING_SERVERS="$(hostname -s)" python3 scripts/sting/debug.py ci read
 
 手动构建和夜间任务默认使用 `ci.results/.sting-cache/`。编译节点优先从 `~/xs-env/{XiangShan-CI,XiangShan,NEMU}` 中读取匹配的 Git 提交及子模块，缺失时从 GitHub 获取。工作区未提交的改动不会进入缓存。
 
-在本轮 `ci.log` 中搜索 `[cache]`。EMU 和 NEMU 分别显示 `HIT` 或 `MISS`。修改用例数量、选择方式和并发数可复用两者。修改 DUT 源码、子模块、后端、配置、有效线程数或波形开关会重编 EMU。更新 NEMU 版本或配置只重编 NEMU。工具链变更或校验失败时重编对应产物。
+在本轮 `ci.log` 中搜索 `[cache]`，查看 EMU、No-Diff EMU 和 NEMU 的 `HIT` 或 `MISS`。开启 `trace` 时，原测使用带波形支持的 EMU，自检使用同一提交、同一后端和线程数的无波形 EMU。缺少两版时并行编译，共用 `compiler_jobs`。可用内存扣除预留后不足 256 GiB 或只有一个编译任务时串行编译。关闭 `trace` 时两种模式共用无波形 EMU。修改用例数和并发数不影响编译缓存。
 
 在 `.sting/ci/build-identity.json` 中查看请求的 DUT 提交 `requested_dut_commit` 和实际编译的提交 `dut_commit`。仅变更根目录 README、`.github/` 或 `scripts/sting/` 时两者可能不同。每轮创建独立队列和日志，源码与二进制链接到对应的缓存目录。保留历史任务所引用的缓存，避免修改其中的文件。
 
@@ -147,14 +148,19 @@ python3 scripts/sting/debug.py ci prefill --repository OWNER/XiangShan \
 
 ### 查看结果
 
-CI 在测试结束后、波形重放前，对日志中有明确 DiffTest 差异的用例自动执行一次 `--no-diff` 自检。用 `replay_slots` 控制诊断主机上的复测并发。复测沿用原始 EMU、ELF、seed 和执行限制，不改变原始计数、停止阈值和波形重放模式。
+日志中出现明确的 DiffTest 差异时，测试节点在原仿真槽位立即执行一次 `--no-diff` 自检，沿用相同的 ELF、seed 和执行限制。自检结束后该槽位才领取下一例。诊断阶段复用自检结果，波形重放仍使用原测 EMU。用 `progress --ci` 查看仅 Diff 失败数、自检失败数和停止阈值，在 `ci.log` 中搜索 `[No-Diff]` 查看每例自检进度。
 在结果目录的 `README.md` 查看两次结果，在 `failures/<用例名>/analysis.md` 查看复测日志位置。自检通过不能排除 RTL 问题。
 
 CI 回归和定向测试将每轮结果写入 Runner 本地配置中的 `ci.results`。
 CI 将各主机的标准输出和错误输出合并到运行目录的 `ci.log`，全量分批回归每批一份。详细报告、源码、日志和波形保留在共享目录。
-在 GitHub Actions 的 **Summary** 查看整体统计和失败用例详情。按 `Case ID` 在共享目录查看对应报告。非数字文件名用匿名编号代替。错误类型是初步分类，根因确认单独计数。修复复测仅统计修复版 EMU 运行原例通过的数量，不计入原测 PASS。
-全部通过显示 `All Passed`，有未通过用例显示 `Issues Found`，达到停止阈值显示 `Threshold Reached`。后两种情况产生警告，正常完成的任务显示成功。请按 `FAIL` 和 `Pending` 核对未通过和未执行的数量。全量分批回归遇到未通过用例仍暂停派发下一批。
-编译、运行环境、诊断或结果核对出错时，任务显示失败。手动取消保留取消状态。
+在 GitHub Actions 的 **Summary** 查看整体统计和失败用例详情。按 `Case ID` 在共享目录查看对应报告。非数字文件名用匿名编号代替。错误类型是初步分类。修复复测仅统计修复版 EMU 运行原例通过的数量，不计入原测 PASS。
+全部通过显示 `All Passed`，有未通过用例显示 `Issues Found`，达到停止阈值显示 `Threshold Reached`。后两种情况产生警告，正常完成的任务显示成功。`Pending` 表示未执行完的用例数。
+
+`Overall Summary` 中，`PASS` 只统计原测通过。差分失败后自检通过的用例单列为“仅 Diff 失败”，不计入 `FAIL`。自检失败计入 `FAIL`，没有有效自检结论的原测异常计入“待确认”。`Failure Details` 保留全部原测异常，用 `No-Diff` 列区分自检结果。仅 Diff 失败通常标为“疑似 STING”，具体原因仍需核查。波形、AI 分析和修复复测的分母均为原测非 PASS 数。
+
+全量分批回归（`full`）在本批执行结束、核对完成且必需文件交付后继续派发下一批，保留每批的非 PASS 记录。
+
+模型请求或输出格式错误在重试耗尽后显示 `AI analysis failed` 和受影响的用例数。其余用例继续分析，CI 保留已有证据并继续执行。编译、运行环境、必需文件交付或结果核对出错时，任务显示失败。手动取消保留取消状态。
 本地 `debug.py run` 使用 `paths.results`，最近一次的目录记录在 `build/sting-debug/latest-run.json`。
 本地 `targeted` 默认写入 `/tmp/sting-targeted-results/`，可通过 `--results` 指定目录。
 
