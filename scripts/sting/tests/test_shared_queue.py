@@ -3,6 +3,7 @@ import copy
 import multiprocessing
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import tempfile
@@ -100,6 +101,9 @@ class SharedQueueTests(unittest.TestCase):
         def admit(config, active, requested):
             gib = config['resources']['memory_gib_per_test']
             reservations.append((gib, [s['reservation_gib'] for s in active]))
+            if config is live.replay_config and reservations.count((16, [2])) <= 2:
+                # Stay busy beyond the old timeout, then supply a waveform.
+                raise regression.ResourceBusy('same_numa_groups=0')
             return dict(slots=[dict(self.slot, reservation_gib=gib, cpu=gib)])
 
         def simulate(config, entry, *args):
@@ -140,7 +144,7 @@ class SharedQueueTests(unittest.TestCase):
             self.assertEqual(regression.run_queue(queue, queue.config, 0, slots=1, ci=True, live=live), 0)
             self.assertTrue(ai_done.is_set())
             self.assertEqual(observed, [16])
-            self.assertIn((16, [2]), reservations)
+            self.assertEqual(reservations.count((16, [2])), 3)
             self.assertEqual(live.disk.reserved, 0)
             self.assertEqual(queue.status()['diff_only'], 1)
             report = queue.directory.parent / 'failures/0000'
@@ -253,52 +257,66 @@ class SharedQueueTests(unittest.TestCase):
             self.assertEqual(live.completed, 2)
             capture.assert_not_called()
 
-    def test_diagnosis_worker_keeps_listening_after_local_test_resource_timeout(self):
+    def test_waiting_ci_worker_resumes_after_local_timeout(self):
+        self.cases(1)
+        queue = self.queue()
+        refusals = [regression.ResourceBusy('same_numa_groups=0'), regression.ResourceBusy('memory_slots=0')]
+        with patch.object(regression, 'admit', side_effect=[*refusals, dict(slots=[self.slot])]), \
+                patch('builtins.print') as messages:
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, ci=True), 0)
+        self.assertIn('[资源等待]', str(messages.call_args_list))
+        self.assertIn('[资源恢复]', str(messages.call_args_list))
+        self.assertEqual(queue.status()['passed'], 1)
+        self.assertFalse(list(queue.directory.glob('sessions/*/admission.json')))
+
+    def test_waiting_diagnosis_worker_handles_peer_and_yields_busy_replay_to_final_job(self):
         self.cases(1)
         self.config['queue']['live_diagnosis'] = 'node-a'
         self.config['replay'].update(enabled=True, max_case_disk_mib=1)
         queue = self.queue()
         peer = regression.SharedQueue(queue.directory)
-        profile = dict(backend='verilator', threads=1, source_manifest='fixture', source_manifest_sha256='a')
-        live = debug.LiveDiagnosis(queue, profile, 1)
-        heartbeat = queue.directory / 'sessions/remote/testing'
-        heartbeat.parent.mkdir()
-        heartbeat.touch()
+        live = debug.LiveDiagnosis(queue, dict(backend='verilator', threads=1), 1)
         owner = dict(session='remote', hostname='node-b')
-        original = live.drain
-        analyses = []
 
-        def drain():
-            self.assertTrue(peer.pending_hint())
+        def peer_finishes(_):
+            with patch('builtins.print') as messages:
+                regression.show_progress(SimpleNamespace(run_dir=queue.directory, ci=False))
+            self.assertIn('资源等待', str(messages.call_args_list))
+            self.assertEqual(peer.status()['pending'], 1)
             entry = peer.claim(owner)
             peer.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
-                                           attempts=[], elapsed_seconds=1))
-            heartbeat.unlink()
-            original()
+                                            attempts=[], elapsed_seconds=1))
 
-        def analyze(group, label):
-            analyses.append(group['replay'])
-            return {}
-
-        with patch.object(regression, 'admit', side_effect=RuntimeError('host busy')), \
-                patch.object(regression, 'case_analyzer', return_value=analyze), \
-                patch.object(live, 'drain', side_effect=drain), patch.object(live, 'publish') as publish:
+        with patch.object(regression, 'admit', side_effect=regression.ResourceBusy('host busy')), \
+                patch.object(regression.STOP, 'wait', side_effect=peer_finishes), \
+                patch.object(live, 'submit_ai') as analyze:
             self.assertEqual(regression.run_queue(queue, queue.config, 0, ci=True, live=live), 0)
-            self.assertEqual(queue.status()['failed'], 1)
-            self.assertEqual(len(analyses), 1)
-            self.assertIn('resources unavailable', analyses[0]['error'])
-            self.assertIsNone(analyses[0]['waveform'])
-            publish.assert_called_once()
-            self.assertFalse(regression.STOP.is_set())
+        analyze.assert_not_called()
+        self.assertEqual(live.seen, {queue.entries[0]['id']})
+        self.assertEqual(queue.status()['failed'], 1)
+        self.assertEqual(len(list(debug.failure_records(queue.directory))), 1)
+        complete = regression.load(next(queue.directory.glob('sessions/*/complete.json')))
+        self.assertEqual(complete['claimed'], 0)
+        self.assertFalse(regression.STOP.is_set())
 
-    def test_live_worker_does_not_mask_unclaimed_cases_after_timeout(self):
+    def test_ci_wait_obeys_shard_deadline_and_does_not_mask_errors(self):
         self.cases(1)
-        self.config['queue']['live_diagnosis'] = 'node-a'
         queue = self.queue()
-        live = debug.LiveDiagnosis(queue, dict(backend='verilator', threads=1), 1)
-        with patch.object(regression, 'admit', side_effect=RuntimeError('host busy')):
+        with patch.object(regression, 'admit', side_effect=RuntimeError('numactl is required')):
+            with self.assertRaisesRegex(RuntimeError, 'numactl'):
+                regression.run_queue(queue, queue.config, 0, ci=True)
+        queue.config['execution']['shard_timeout_seconds'] = 0.5
+        with patch.object(regression, 'admit', side_effect=regression.ResourceBusy('host busy')):
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, ci=True), 1)
+        self.assertTrue(regression.STOP.is_set())
+        self.assertEqual(queue.status()['pending'], 1)
+
+    def test_ci_disk_guard_still_times_out(self):
+        self.cases(1)
+        queue = self.queue()
+        with patch.object(regression.DiskBudget, 'capacity', return_value=0):
             with self.assertRaisesRegex(RuntimeError, 'admission timed out'):
-                regression.run_queue(queue, queue.config, 0, ci=True, live=live)
+                regression.run_queue(queue, queue.config, 0, ci=True)
         self.assertEqual(queue.status()['pending'], 1)
 
     def test_live_diagnosis_deduplicates_notifications_and_does_not_stop_on_ai_error(self):

@@ -382,6 +382,22 @@ class CIPipelineTests(unittest.TestCase):
         self.assertNotIn('fixture-private-key', log)
         self.assertFalse((self.root / 'summary').exists())
 
+    def test_worker_completion_requires_successful_pipeline(self):
+        host = debug.socket.gethostname().split('.')[0]
+        config = self.root / 'config.json'
+        regression.write_json(config, dict(ci=dict(results=str(self.root), corpus=str(self.root))))
+        directory = self.root / 'run' / '.sting'
+        directory.mkdir(parents=True)
+        env = dict(os.environ, STING_CI='1', STING_CI_CONFIG=str(config), STING_RUN_DIR='run',
+                   STING_SERVER=host, STING_WORKER_RUN='42-1', GITHUB_RUN_ID='42')
+        marker = directory / f'.worker-42-1-{host}.ok'
+        for pipeline in ('false | true', 'true | false', 'true | true'):
+            script = pipeline + '\npython3 -B scripts/sting/debug.py ci worker-complete'
+            result = subprocess.run(['bash', '-eo', 'pipefail', '-c', script], cwd=debug.ROOT, env=env,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode == 0, pipeline == 'true | true', result.stderr)
+            self.assertEqual(marker.exists(), result.returncode == 0)
+
     def test_parallel_log_writers_keep_all_records(self):
         def write(worker):
             for case in range(10):
@@ -770,6 +786,79 @@ class CIPipelineTests(unittest.TestCase):
                 self.assertEqual(outputs.read_text(), expected)
                 self.assertIn(f"Pending {10 - counts['passed'] - counts['failed']}", summary.read_text())
 
+    def test_worker_matrix_uses_only_current_successful_hosts(self):
+        directory = self.root / 'queue-tests'
+        directory.mkdir()
+        (directory / 'ready.json').touch()
+        args = argparse.Namespace(root=str(self.root))
+        summary, outputs = self.root / 'summary', self.root / 'outputs'
+        env = dict(STING_CI='1', GITHUB_RUN_ID='42', STING_WORKER_RUN='42-2', STING_RUN_DIR=directory.name,
+                   STING_SERVERS='node036,node037,node038', STING_SERVER='node036',
+                   STING_BUILD_RESULT='success', STING_WORKER_RESULT='success', STING_DIAGNOSIS_RESULT='success',
+                   GITHUB_STEP_SUMMARY=str(summary), GITHUB_OUTPUT=str(outputs))
+        counts = dict(total=100, passed=94, failed=6, unfinished=0, stop_reason=None)
+        def report(code, label, warning='', **changes):
+            summary.write_text('')
+            outputs.write_text('')
+            queue.return_value.status.return_value = dict(counts, **changes)
+            self.assertEqual(debug.publish_ci(args), code)
+            self.assertIn('## STING · ' + label, summary.read_text())
+            self.assertIn(warning, outputs.read_text())
+
+        with patch.dict(os.environ, env, clear=True), patch.object(regression, 'SharedQueue') as queue, \
+                patch.object(debug, 'ci_path', return_value=directory), \
+                patch.object(debug.socket, 'gethostname', return_value='node036.example'):
+            (directory / '.worker-42-1-node036.ok').write_text('ok')
+            debug.worker_marker(directory, 'node039').write_text('ok')
+            report(1, 'Infrastructure Error', 'Workers failed 3')
+            with patch.dict(os.environ, STING_SERVERS='node036'):
+                report(1, 'Infrastructure Error')
+            with patch.dict(os.environ, STING_WORKER_RESULT='cancelled'):
+                report(0, 'Cancelled')
+            with patch.dict(os.environ, STING_SERVER='node038'), self.assertRaises(ValueError):
+                debug.ci_command(argparse.Namespace(ci_action='worker-complete'))
+            debug.ci_command(argparse.Namespace(ci_action='worker-complete'))
+            report(0, 'All Passed', 'Workers failed 2', passed=100, failed=0)
+            debug.worker_marker(directory, 'node037').write_text('ok')
+            with patch.dict(os.environ, STING_WORKER_RESULT='failure'):
+                report(0, 'Issues Found', 'Non-PASS 6 · Workers failed 1')
+                self.assertIn('Workers failed 1 · node038', summary.read_text())
+            report(0, 'Incomplete', 'Workers failed 1', passed=92, unfinished=2)
+            self.assertIn('Pending 2', summary.read_text())
+            report(0, 'Threshold Reached', 'Workers failed 1', passed=90, stop_reason='failure_limit',
+                   stop_after_failures=5, self_check_failed=5)
+            report(0, 'Incomplete', infrastructure_errors=1, worker_errors=['node038'])
+            report(1, 'Infrastructure Error', infrastructure_errors=1, worker_errors=['node036'])
+            with patch.dict(os.environ, STING_DIAGNOSIS_RESULT='failure'):
+                report(1, 'Infrastructure Error')
+            with patch.dict(os.environ, STING_BUILD_RESULT='failure'):
+                report(1, 'Infrastructure Error')
+            with patch.object(queue.return_value, 'status', side_effect=RuntimeError('invalid queue result')):
+                report(1, 'Incomplete')
+            debug.worker_marker(directory, 'node038').write_text('ok')
+            report(0, 'All Passed', passed=100, failed=0)
+            self.assertNotIn('Workers failed', summary.read_text())
+            self.assertEqual(outputs.read_text(), '')
+
+    def test_partial_workers_only_relax_queue_coverage_during_diagnosis(self):
+        config = self.config()
+        config['replay']['enabled'] = True
+        config['execution']['crosscheck_diff'] = False
+        def groups(directory, allow_incomplete, snapshot):
+            snapshot['not_finished'] = 1
+            return config, []
+        with patch.dict(os.environ, STING_CI='1', GITHUB_RUN_ID='42', STING_WORKER_RUN='42-1',
+                        STING_SERVERS='node-a,node-b'), patch.object(regression, 'diagnosis_groups', side_effect=groups), \
+                patch.object(debug, 'collect', return_value={}), patch.object(debug, 'export') as export:
+            debug.worker_marker(self.root, 'node-a').write_text('ok')
+            export.return_value = dict(complete=False, ci_delivery_complete=False, ci_cases_complete=True)
+            self.assertEqual(regression.diagnose(self.root, allow_incomplete=True), 0)
+            export.return_value['ci_cases_complete'] = False
+            self.assertEqual(regression.diagnose(self.root, allow_incomplete=True), 1)
+            export.return_value['ci_cases_complete'] = True
+            debug.worker_marker(self.root, 'node-b').write_text('ok')
+            self.assertEqual(regression.diagnose(self.root, allow_incomplete=True), 1)
+
     def test_ci_requires_delivery_but_allows_pending_causal_review(self):
         config = self.config()
         config['replay']['enabled'] = True
@@ -852,6 +941,15 @@ class CIPipelineTests(unittest.TestCase):
             diagnose.return_value = 0
             result['infrastructure_errors'] = 1
             self.assertEqual(debug.static_ci('finalize'), 1)
+            directory = self.root / env['STING_RUN_DIR']
+            directory.mkdir(parents=True)
+            with patch.dict(os.environ, STING_WORKER_RUN='42-1', GITHUB_RUN_ID='42', STING_SERVERS='node-a,node-b'):
+                result.update(passed=3, missing=1, errors=['missing shard'], worker_errors=['node-b'])
+                self.assertEqual(debug.static_ci('finalize'), 1)
+                debug.worker_marker(directory, 'node-a').write_text('ok')
+                self.assertEqual(debug.static_ci('finalize'), 0)
+                result.update(worker_errors=[])
+                self.assertEqual(debug.static_ci('finalize'), 1)
             dispatch.assert_not_called()
 
     def test_build_failure_exposes_no_paths_or_arbitrary_status(self):
@@ -1014,7 +1112,15 @@ class CIPipelineTests(unittest.TestCase):
             self.assertIn('shell: bash', text)
             self.assertIn('if: steps.sting.outputs.sting_warning', text)
             self.assertIn('::warning title=STING::', text)
-            self.assertNotIn('continue-on-error:', text)
+            job = 'test' if text == workflow else 'run'
+            matrix = text.split('jobs:', 1)[1].split(f'  {job}:\n', 1)[1].split('    steps:', 1)[0]
+            self.assertIn('continue-on-error: true', matrix)
+            self.assertEqual(text.count('continue-on-error:'), 1)
+            self.assertIn('fail-fast: false', matrix)
+            self.assertIn('worker_run: ${{ github.run_id }}-${{ github.run_attempt }}', text)
+            self.assertEqual(text.count('STING_WORKER_RUN:'), 3 if text == workflow else 2)
+            stage = 'worker' if text == workflow else 'run'
+            self.assertIn(f'ci log {stage}\n          python3 scripts/sting/debug.py ci worker-complete', text)
             self.assertNotIn('upload-artifact', text)
             self.assertNotIn('secrets.SUB2API_API_KEY', text)
             for key in ('servers', 'build_host', 'diagnosis_host'):

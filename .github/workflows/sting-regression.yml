@@ -199,6 +199,7 @@ jobs:
     runs-on: ${{ fromJSON(needs.config.outputs.labels) }}
     timeout-minutes: 120
     outputs:
+      worker_run: ${{ github.run_id }}-${{ github.run_attempt }}
       matrix: ${{ steps.plan.outputs.matrix }}
       run_dir: ${{ steps.plan.outputs.run_dir }}
       root: ${{ steps.plan.outputs.root }}
@@ -217,6 +218,8 @@ jobs:
         run: python3 -u scripts/sting/debug.py ci plan 2>&1 | python3 scripts/sting/debug.py ci log plan
 
   run:
+    # The final report checks per-host completion, including jobs that never start.
+    continue-on-error: true
     needs: plan
     strategy:
       fail-fast: false
@@ -231,10 +234,12 @@ jobs:
       - name: Run assigned shard
         env:
           STING_RUN_DIR: ${{ matrix.run_dir }}
+          STING_WORKER_RUN: ${{ needs.plan.outputs.worker_run }}
           STING_SERVER: ${{ matrix.server }}
           STING_SLOTS: ${{ inputs.slots }}
         run: |
           python3 -u scripts/sting/debug.py ci run 2>&1 | python3 scripts/sting/debug.py ci log run
+          python3 scripts/sting/debug.py ci worker-complete
 
   summarize:
     needs: [config, plan, run]
@@ -256,6 +261,7 @@ jobs:
           STING_REPLAY_SLOTS: ${{ inputs.replay_slots }}
           STING_RUN_DIR: ${{ needs.plan.outputs.run_dir }}
           STING_BATCH_ROOT: ${{ needs.plan.outputs.root }}
+          STING_WORKER_RUN: ${{ needs.plan.outputs.worker_run }}
           STING_WORKER_RESULT: ${{ needs.run.result }}
           STING_NEXT_INDEX: ${{ needs.plan.outputs.next_index }}
           STING_BATCH_INDEX: ${{ needs.plan.outputs.index }}

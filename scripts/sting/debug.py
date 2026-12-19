@@ -2892,10 +2892,11 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         readme = write_readme(public, entries, complete, snapshot or {}, secret)
     else:
         readme = publish(public, root, entries, complete, snapshot or {}, secret, floor)
+    ci_cases_complete = all(entry['ci_delivery_complete'] for entry in entries)
     return dict(root=str(root), index=str(root / 'index.json'), readme=str(readme),
                 cases=str(public / 'failures'), nonpass_count=len(entries), complete=complete,
                 execution_complete=execution_complete,
-                ci_delivery_complete=drained and all(entry['ci_delivery_complete'] for entry in entries))
+                ci_cases_complete=ci_cases_complete, ci_delivery_complete=drained and ci_cases_complete)
 
 
 def organize(directory):
@@ -3108,9 +3109,41 @@ def ci_result_name(ref, model):
     return regression.name(f'result{stamp}_{component(branch, 48)}_{component(model, 24)}')
 
 
+def worker_marker(directory, host):
+    run = os.environ['STING_WORKER_RUN']
+    if not re.fullmatch(r'[0-9]+-[0-9]+', run) or run.split('-')[0] != os.environ['GITHUB_RUN_ID']:
+        raise ValueError('invalid worker run identifier')
+    return regression.state_directory(directory) / f'.worker-{run}-{regression.name(host)}.ok'
+
+
+def worker_result(directory):
+    """Job-level continue-on-error makes the matrix conclusion insufficient."""
+    result = os.environ.get('STING_WORKER_RESULT', 'success')
+    if 'STING_WORKER_RUN' not in os.environ or result == 'cancelled':
+        return result, []
+    hosts = [server['name'] for server in routes()['servers']]
+    missing = []
+    for host in hosts:
+        marker = worker_marker(directory, host)
+        try:
+            complete = not marker.is_symlink() and marker.is_file() and marker.read_bytes() == b'ok'
+        except OSError:
+            complete = False
+        if not complete:
+            missing.append(host)
+    return ('failure' if len(missing) == len(hosts) else 'success'), missing
+
+
 def static_ci(action):
     managed = bool(os.environ.get('STING_CI'))
-    if action == 'config':
+    if action == 'worker-complete':
+        host = os.environ['STING_SERVER']
+        require_host(host)
+        # Bash -eo pipefail reaches this command only after both worker and logger succeed.
+        marker = worker_marker(ci_path(os.environ['STING_RUN_DIR']), host)
+        with marker.open('x') as output:
+            output.write('ok')
+    elif action == 'config':
         ci_output('labels', routes()['diagnosis_labels'])
     elif action == 'run':
         return regression.run(ci_path(os.environ['STING_RUN_DIR']), regression.name(os.environ['STING_SERVER']),
@@ -3179,8 +3212,8 @@ def static_ci(action):
                 regression.aggregate_batches(root)
             raise
         if managed:
-            worker = os.environ.get('STING_WORKER_RESULT', 'success')
-            status = count_summary(directory, worker if diagnosed else 'failure', batch=result)
+            worker, missing = worker_result(directory)
+            status = count_summary(directory, worker if diagnosed else 'failure', batch=result, missing=missing)
         if root:
             aggregate = regression.aggregate_batches(root)
             if int(os.environ.get('STING_BATCH_INDEX', '0')) == 0:
@@ -3192,8 +3225,8 @@ def static_ci(action):
                     note='observed first-batch throughput; frozen conservative batch sizes remain bounded',
                     summarized_batches=aggregate['finished_batches']))
         if managed:
-            if status == 'cancelled':
-                return 0
+            if status in ('cancelled', 'partial'):
+                return 0  # Never dispatch another batch with unaccounted cases.
             if status not in CI_COMPLETED or not regression.batch_finished(result):
                 return 1
         elif not result['ok'] or not diagnosed:
@@ -4057,6 +4090,8 @@ class LiveDiagnosis:
         self.publication = {}, {}, {}
         self.completed = self.failed = self.submitted = 0
         self.next_scan = self.next_log = self.next_admission = 0
+        self.next_busy_log = 0
+        self.replay_busy = False
         self.blocked_since = None
 
     def start(self, stack, disk):
@@ -4120,6 +4155,7 @@ class LiveDiagnosis:
         self.analyzing[future] = (record, path, group)
 
     def dispatch(self, active):
+        self.replay_busy = False
         if self.remaining <= 0 and not self.replaying:
             # In-flight reservations may still return unused bytes. Only fall
             # back once the total budget has actually been consumed.
@@ -4136,6 +4172,16 @@ class LiveDiagnosis:
             if not room:
                 raise RuntimeError('no scratch space for replay')
             snapshot = regression.admit(self.replay_config, active=active, requested=room)
+        except regression.ResourceBusy as error:
+            # Keep the FIFO intact. A logs-only analysis would be invalidated
+            # by the new waveform and run a second time during finalization.
+            self.blocked_since = None
+            self.replay_busy = True
+            now = time.monotonic()
+            if now >= self.next_busy_log:
+                print(f'[重放等待] {len(self.waiting)} 例等待空闲资源，保留重放优先级。{error}', flush=True)
+                self.next_busy_log = now + 60
+            return
         except RuntimeError:
             now = time.monotonic()
             if self.blocked_since is None:
@@ -4273,6 +4319,11 @@ class LiveDiagnosis:
             if idle and not (self.replaying or self.analyzing or self.writing):
                 if not self.waiting:
                     break
+                if self.replay_busy:
+                    # No simulations or peers left to release slots. The final
+                    # collector re-reads all records and has a bounded retry.
+                    print(f'[重放等待] 测试已结束，剩余 {len(self.waiting)} 例由汇总任务重试重放并分析。', flush=True)
+                    break
                 self.analyze_blocked()
             regression.STOP.wait(1)
 
@@ -4363,22 +4414,22 @@ def diagnose_ci(arguments):
 
 CI_LABELS = {
     'success': 'All Passed', 'issues': 'Issues Found', 'threshold': 'Threshold Reached',
-    'failure': 'Infrastructure Error', 'incomplete': 'Incomplete', 'cancelled': 'Cancelled',
+    'failure': 'Infrastructure Error', 'incomplete': 'Incomplete', 'partial': 'Incomplete', 'cancelled': 'Cancelled',
 }
 CI_COMPLETED = {'success', 'issues', 'threshold'}
 
 
-def ci_warning(failed, threshold, ai_failed=0):
+def ci_warning(failed, threshold, ai_failed=0, workers=''):
     # Raw process output stays in ci.log. Only this fixed text and the count go to Actions.
     if os.environ.get('GITHUB_OUTPUT'):
         label = CI_LABELS['threshold' if threshold else 'issues']
         message = f'{label} · Non-PASS {int(failed)}'
         if ai_failed:
             message += f' · AI analysis failed {ai_failed}'
-        ci_output('sting_warning', message)
+        ci_output('sting_warning', message + workers)
 
 
-# The Actions page can be public. Only publish fixed labels, numbers and opaque case IDs.
+# Publish only fixed labels, numbers, validated runner labels and opaque case IDs.
 CI_CATEGORIES = {'rtl': 'RTL 错误', 'sting': '疑似 STING', 'nemu': 'NEMU 问题',
                  'environment': '环境错误', 'unknown': '待确认'}
 CI_REASONS = {
@@ -4566,7 +4617,7 @@ def ci_tables(directory, records, total, passed, failed):
     return ''.join(lines), ai_failed
 
 
-def count_summary(directory, status, *, batch=None):
+def count_summary(directory, status, *, batch=None, missing=()):
     """Keep CI status independent of optional per-case diagnostics."""
     destination = os.environ.get('GITHUB_STEP_SUMMARY')
     records = []
@@ -4587,10 +4638,14 @@ def count_summary(directory, status, *, batch=None):
         failed = data['failed'] + data.get('input_errors', 0)
         pending = total - passed - failed
         if status == 'success':
+            valid = total > 0 and min(passed, failed, pending) >= 0
             if data.get('infrastructure_errors') or data.get('errors'):
-                status = 'failure'
-            elif total <= 0 or min(passed, failed, pending) < 0 or (pending and not threshold):
+                affected = set(data.get('worker_errors', []))
+                status = 'partial' if valid and affected and affected.issubset(missing) else 'failure'
+            elif not valid:
                 status = 'incomplete'
+            elif pending and not threshold:
+                status = 'partial' if missing else 'incomplete'
             elif failed:
                 status = 'threshold' if threshold else 'issues'
         counts = int(total), int(passed), int(failed)
@@ -4602,9 +4657,12 @@ def count_summary(directory, status, *, batch=None):
     if status not in CI_LABELS:
         status = 'incomplete'
     ai_failed = 0
+    workers = f' · Workers failed {len(missing)}' if missing else ''
     if destination:
         with open(destination, 'a') as output:
             output.write(f'## STING · {CI_LABELS[status]}\n\n')
+            if missing:
+                output.write(f"Workers failed {len(missing)} · {', '.join(missing)}\n\n")
             if counts is None:
                 output.write('Counts unavailable\n')
             else:
@@ -4613,23 +4671,27 @@ def count_summary(directory, status, *, batch=None):
                 output.write(f'Pending {int(pending)}{warning}\n\n')
                 output.write(tables)
     if status in ('issues', 'threshold'):
-        ci_warning(failed, threshold, ai_failed)
+        ci_warning(failed, threshold, ai_failed, workers)
+    elif missing and os.environ.get('GITHUB_OUTPUT'):
+        ci_output('sting_warning', CI_LABELS[status] + workers)
     return status
 
 
 def publish_ci(arguments):
-    results = [os.environ.get(f'STING_{stage}_RESULT') for stage in ('BUILD', 'WORKER', 'DIAGNOSIS')]
+    directory = run_directory(arguments.root)
+    build = os.environ.get('STING_BUILD_RESULT')
+    worker, missing = worker_result(directory) if build == 'success' else ('skipped', [])
+    results = [build, worker, os.environ.get('STING_DIAGNOSIS_RESULT')]
     status = 'success' if all(value == 'success' for value in results) else (
         'failure' if 'failure' in results else 'cancelled' if 'cancelled' in results else 'incomplete')
-    directory = run_directory(arguments.root)
-    final = count_summary(directory, status)
+    final = count_summary(directory, status, missing=missing)
     print(f'[result] {final}', flush=True)
-    return int(final not in CI_COMPLETED and final != 'cancelled')
+    return int(final not in CI_COMPLETED and final not in ('cancelled', 'partial'))
 
 
 def ci_arguments(parser):
     commands = parser.add_subparsers(dest='ci_action', required=True)
-    for action in ('config', 'plan', 'run', 'finalize', 'configure'):
+    for action in ('config', 'plan', 'run', 'finalize', 'configure', 'worker-complete'):
         command = commands.add_parser(action)
         if action in ('config', 'configure'):
             # Reject invalid dispatch inputs before compiling or running cases.
@@ -4688,12 +4750,12 @@ def ci_command(arguments):
     if action in ('config', 'configure'):
         regression.debug_ai()
     if os.environ.get('STING_CI') and action not in ('configure', 'config'):
-        if action not in ('run', 'worker'):
+        if action not in ('run', 'worker', 'worker-complete'):
             role = 'build_labels' if action == 'build' else 'diagnosis_labels'
             require_host(routes()[role][-1])
         if hasattr(arguments, 'root'):
             arguments.root = ci_path(arguments.root) / '.sting/ci'
-    if action in ('config', 'plan', 'run', 'finalize'):
+    if action in ('config', 'plan', 'run', 'finalize', 'worker-complete'):
         return static_ci(action)
     if arguments.ci_action == 'configure':
         configure()

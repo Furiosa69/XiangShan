@@ -72,7 +72,7 @@ class SimulationThreadTests(unittest.TestCase):
         self.assertEqual(len(more), 2)
         self.assertTrue({cpu % 32 for slot in slots[:2] for cpu in slot['cpus']}.isdisjoint(
             {cpu % 32 for slot in more for cpu in slot['cpus']}))
-        with self.assertRaisesRegex(RuntimeError, 'same_numa_groups=0'):
+        with self.assertRaisesRegex(regression.ResourceBusy, 'same_numa_groups=0'):
             self.admit(active=slots)
 
     def test_busy_smt_and_fragmented_numa_do_not_form_groups(self):
@@ -81,7 +81,7 @@ class SimulationThreadTests(unittest.TestCase):
         self.assertEqual(len(slots), 3)
         self.assertNotIn(0, [cpu % 32 for slot in slots for cpu in slot['cpus']])
         self.config['simulation']['threads'] = 17
-        with self.assertRaisesRegex(RuntimeError, 'same_numa_groups=0'):
+        with self.assertRaisesRegex(regression.ResourceBusy, 'same_numa_groups=0'):
             self.admit()
 
     def test_quota_and_memory_are_per_emu_not_per_core(self):

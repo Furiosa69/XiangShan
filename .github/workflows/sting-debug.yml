@@ -153,6 +153,7 @@ jobs:
     outputs:
       build_labels: ${{ steps.config.outputs.build_labels }}
       diagnosis_labels: ${{ steps.config.outputs.diagnosis_labels }}
+      worker_run: ${{ github.run_id }}-${{ github.run_attempt }}
       matrix: ${{ steps.config.outputs.matrix }}
       run_dir: ${{ steps.config.outputs.run_dir }}
       dut_sha: ${{ steps.config.outputs.dut_sha }}
@@ -303,6 +304,8 @@ jobs:
             --selection "$SELECTION" --selection-seed "$SELECTION_SEED" --stop-after-failures "$FAILURE_LIMIT" 2>&1 | python3 scripts/sting/debug.py ci log build
 
   test:
+    # The final report checks per-host completion, including jobs that never start.
+    continue-on-error: true
     needs: [configure, build]
     strategy:
       fail-fast: false
@@ -316,8 +319,11 @@ jobs:
         working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
+          STING_WORKER_RUN: ${{ needs.configure.outputs.worker_run }}
           STING_SERVER: ${{ matrix.server }}
-        run: python3 -u scripts/sting/debug.py ci worker --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker
+        run: |
+          python3 -u scripts/sting/debug.py ci worker --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker
+          python3 scripts/sting/debug.py ci worker-complete
       - &sting-warning
         name: Show STING findings
         if: steps.sting.outputs.sting_warning
@@ -336,6 +342,7 @@ jobs:
         working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
+          STING_WORKER_RUN: ${{ needs.configure.outputs.worker_run }}
         run: python3 -u scripts/sting/debug.py ci diagnose --root "$STING_RUN_DIR" --ai-slots "$STING_AI_SLOTS" 2>&1 | python3 scripts/sting/debug.py ci log diagnose
 
   report:
@@ -351,6 +358,7 @@ jobs:
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
           STING_BUILD_RESULT: ${{ needs.readiness.result == 'success' && needs.build.result || needs.readiness.result }}
+          STING_WORKER_RUN: ${{ needs.configure.outputs.worker_run }}
           STING_WORKER_RESULT: ${{ needs.test.result }}
           STING_DIAGNOSIS_RESULT: ${{ needs.diagnose.result }}
         run: python3 -u scripts/sting/debug.py ci publish --root "$STING_RUN_DIR" 2>&1 | python3 scripts/sting/debug.py ci log publish

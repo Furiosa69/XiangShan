@@ -248,6 +248,19 @@ print('# 错误现象\\n' + key + '\\n# AI初步推理\\n待核实。\\n# 结合
         with self.assertRaises(FileExistsError):
             self.run_mock(directory)
 
+    def test_missing_worker_does_not_mask_invalid_records(self):
+        self.cases(4)
+        self.config['servers'].append(dict(name='second', kind='epyc', labels=['self-hosted', 'epyc', 'second']))
+        directory = self.planned()
+        self.assertEqual(self.run_mock(directory), 0)
+        result = regression.summarize(directory)
+        self.assertEqual(result['worker_errors'], ['second'])
+        self.assertEqual(debug.count_summary(directory, 'success', batch=result, missing=['second']), 'partial')
+        records = directory / self.hostname / 'records.jsonl'
+        records.write_text(records.read_text() * 2)
+        result = regression.summarize(directory)
+        self.assertEqual(debug.count_summary(directory, 'success', batch=result, missing=['second']), 'failure')
+
     def test_static_shard_self_checks_before_diagnosis(self):
         self.cases(1)
         self.config['execution']['crosscheck_diff'] = True

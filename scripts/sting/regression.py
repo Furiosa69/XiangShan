@@ -286,12 +286,20 @@ def numa_memory_available(node):
                 reclaimable_slab_bytes=fields.get('SReclaimable', 0))
 
 
+class ResourceBusy(RuntimeError):
+    """No CPU/NUMA or memory slot is currently available."""
+
+
+class DiskBusy(RuntimeError):
+    """The local scratch space guard refused a reservation."""
+
+
 def admit(config, active=(), requested=None):
     settings = config['resources']
     threads = resolve_simulation(config)['threads']
     scratch = Path(config['paths']['scratch'])
     if shutil.disk_usage(scratch).free < settings['minimum_disk_free_gib'] * GIB:
-        raise RuntimeError('resource admission refused: insufficient local disk space')
+        raise DiskBusy('resource admission refused: insufficient local disk space')
     allowed = set(os.sched_getaffinity(0))
     groups = cgroup_snapshot()
     capacity = float(len(allowed))
@@ -395,15 +403,15 @@ def admit(config, active=(), requested=None):
                     same_numa_groups=len(candidates), cpu_slots=cpu_slots, memory_slots=memory_slots,
                     numa_memory_estimates=node_memory, numa_memory_blocked_groups=memory_blocked,
                     cpu_budget_remaining=max(0, ceiling - used - reserved_cpu))
+    if settings['numa'] and not shutil.which('numactl'):
+        raise RuntimeError('numactl is required')
     if not count:
-        raise RuntimeError('resource admission refused: '
+        raise ResourceBusy('resource admission refused: '
                            f'threads_per_emu={threads}, idle_physical_cores={idle_physical_cores}, '
                            f'same_numa_groups={len(candidates)}, cpu_slots={cpu_slots}, '
                            f'memory_slots={memory_slots}, cpu_budget_remaining='
                            f'{snapshot["cpu_budget_remaining"]:.2f}, numa_memory_blocked_groups={memory_blocked}, '
                            f'numa_available_gib={ {node: round(item["bytes"] / GIB, 2) for node, item in node_memory.items() if item} }')
-    if settings['numa'] and not shutil.which('numactl'):
-        raise RuntimeError('numactl is required')
     return snapshot
 
 
@@ -426,7 +434,7 @@ class DiskBudget:
 
     def check(self, additional=0):
         if shutil.disk_usage(self.root).free < self.floor + additional:
-            raise RuntimeError('disk guard: insufficient local scratch space')
+            raise DiskBusy('disk guard: insufficient local scratch space')
 
     def capacity(self, per_case):
         with self.lock:
@@ -1763,6 +1771,8 @@ def summarize(directory):
     starts = []
     ends = []
     metrics = []
+    worker_errors = set()
+    invalid_records = False
     for server in config['servers']:
         server_name = server['name']
         shard = load(directory / 'shards' / (server_name + '.json'))
@@ -1806,6 +1816,8 @@ def summarize(directory):
                             metrics[-1].update(no_diff=record['no_diff'], seed=record.get('seed'))
                         actual.add(case_id)
                         seen[case_id] = record
+                        if case_execution_error(record):
+                            worker_errors.add(server_name)
                         if record['status'] != 'pass':
                             key = record['fingerprint']
                             group = groups.setdefault(key, dict(fingerprint=key, category=record['category'],
@@ -1814,6 +1826,8 @@ def summarize(directory):
                             group['members'].append(case_id)
                     except (ValueError, KeyError, TypeError) as error:
                         errors.append(f'{result_path}:{number}: {error}')
+                        invalid_records = True
+        before = len(errors)
         completion = directory / server_name / 'complete.json'
         if completion.exists():
             complete = load(completion)
@@ -1834,6 +1848,8 @@ def summarize(directory):
             errors.append(f'{server_name}: missing completion marker')
         if actual != shard_ids:
             errors.append(f'{server_name}: missing {len(shard_ids - actual)} cases')
+        if len(errors) != before:
+            worker_errors.add(server_name)
     missing = set(expected) - set(seen)
     passed = sum(record['status'] == 'pass' for record in seen.values())
     inputs = sum(record['status'] == 'input_error' for record in seen.values())
@@ -1854,6 +1870,7 @@ def summarize(directory):
                   selection_seed=config['execution']['selection_seed'],
                   total=len(expected), passed=passed, failed=failed, input_errors=inputs,
                   infrastructure_errors=infrastructure, missing=len(missing), errors=errors,
+                  worker_errors=[] if invalid_records else sorted(worker_errors),
                   slot_seconds=slot_seconds, peak_rss_bytes_sampled=peak, servers=timings,
                   dut=config['dut'], artifacts=load(directory / 'artifacts.json'), case_metrics=metrics,
                   wall_seconds=wall_seconds, total_instructions=instructions, instruction_counted_cases=len(counted),
@@ -2236,7 +2253,12 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
     if managed:
         failed |= any(execution_error(check) for check in checks.values())
         if delivery_required and not delivered['complete']:
-            failed |= not delivered.get('ci_delivery_complete', delivered.get('execution_complete'))
+            delivered_ok = delivered.get('ci_delivery_complete', delivered.get('execution_complete', False))
+            # The report accounts for abandoned claims. Still require evidence for every recorded case.
+            if allow_incomplete and snapshot.get('not_finished') and delivered.get('ci_cases_complete'):
+                worker, missing = debug.worker_result(directory)
+                delivered_ok = delivered_ok or (worker == 'success' and bool(missing))
+            failed |= not delivered_ok
     warning = managed and not failed and summary['model_failed']
     review_pending = bool(not failed and delivery_required and not delivered['complete'])
     if failed:
@@ -2892,6 +2914,7 @@ class SharedQueue:
     def status(self, *, failures=None):
         counts = dict(total=len(self.entries), pending=0, unfinished=0, passed=0, failed=0,
                       self_check_failed=0, diff_only=0, infrastructure_errors=0)
+        worker_errors = set()
         instruction_counts = []
         elapsed = 0
         for entry in self.entries:
@@ -2923,7 +2946,9 @@ class SharedQueue:
                 outcome = self_check_status(record, check)
                 counts['self_check_failed'] += outcome == 'failed'
                 counts['diff_only'] += outcome == 'pass'
-                counts['infrastructure_errors'] += case_execution_error(record)
+                if case_execution_error(record):
+                    counts['infrastructure_errors'] += 1
+                    worker_errors.add(record.get('hostname', '').split('.')[0])
                 elapsed += record['elapsed_seconds']
                 instruction_counts.append(case_counters(record)['instructions'])
         complete = counts['pending'] == 0 and counts['unfinished'] == 0
@@ -2931,6 +2956,7 @@ class SharedQueue:
         measured = bool(instruction_counts) and all(value is not None for value in instruction_counts)
         total = sum(instruction_counts) if measured else None
         return dict(counts, complete=complete, ok=complete and counts['failed'] == 0,
+                    worker_errors=sorted(worker_errors),
                     stopped=stopped, stop_reason='failure_limit' if stopped else None,
                     stop_after_failures=self.failure_limit,
                     diagnosis_ready=complete or (stopped and counts['unfinished'] == 0),
@@ -2996,7 +3022,8 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                     raise RuntimeError('artifact changed during local staging')
             active = {}
             notify_live = False
-            test_timeout = False
+            waiting_since = None
+            next_notice = 0
             stalled = time.monotonic()
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 while active or (not exhausted and claimed < case_count and not STOP.is_set()):
@@ -3010,7 +3037,7 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                     if can_claim and not queue.pending_hint():
                         exhausted = True
                         can_claim = False
-                    if ci and config.get('queue', {}).get('live_diagnosis') and time.monotonic() >= next_heartbeat:
+                    if ci and time.monotonic() >= next_heartbeat:
                         with contextlib.suppress(OSError):
                             heartbeat.touch()
                         next_heartbeat = time.monotonic() + 15
@@ -3025,8 +3052,36 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                         try:
                             room = min(workers - len(active), case_count - claimed, disk.capacity(per_case))
                             if room < 1:
-                                raise RuntimeError('disk guard: no unreserved space for another case')
+                                raise DiskBusy('disk guard: no unreserved space for another case')
                             snapshot = admit(admission, active=occupied, requested=room)
+                        except RuntimeError as error:
+                            now = time.monotonic()
+                            if ci and not isinstance(error, (ResourceBusy, DiskBusy)):
+                                raise
+                            # A CI worker may become useful again long after the local
+                            # admission timeout. Do not claim work until it has a slot.
+                            if ci and isinstance(error, ResourceBusy):
+                                stalled = now
+                            elif not occupied and now - stalled > resources['admission_timeout_seconds']:
+                                raise RuntimeError('resource admission timed out; '
+                                                   'unclaimed cases remain pending') from error
+                            if now >= next_notice:
+                                idle = not active
+                                if idle and waiting_since is None:
+                                    waiting_since = time.time()
+                                state = dict(error=str(error), time=time.time(), waiting_since=waiting_since,
+                                             active=len(active))
+                                atomic_json(output / 'admission.json', state)
+                                if ci and idle:
+                                    print(f'[资源等待] {hostname} 暂停领取，继续检查资源。{error}', flush=True)
+                                next_notice = now + (60 if idle else 15)
+                        else:
+                            if waiting_since is not None and ci:
+                                print(f'[资源恢复] {hostname} 等待 {time.time() - waiting_since:.0f} 秒后恢复领取。',
+                                      flush=True)
+                            waiting_since = None
+                            next_notice = 0
+                            (output / 'admission.json').unlink(missing_ok=True)
                             write_snapshot(output / 'resources.json', snapshot)
                             for slot in snapshot['slots'][:room]:
                                 if STOP.is_set():
@@ -3047,17 +3102,8 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                                 active[future] = (entry, slot)
                                 peak_active = max(peak_active, len(active))
                                 stalled = time.monotonic()
-                        except RuntimeError as error:
-                            atomic_json(output / 'admission.json', dict(error=str(error), time=time.time()))
-                        if occupied:
-                            stalled = time.monotonic()
-                        elif time.monotonic() - stalled > config['resources']['admission_timeout_seconds']:
-                            if live is None:
-                                raise RuntimeError('resource admission timed out; unclaimed cases remain pending')
-                            # The only AI-capable worker must outlive its local test slots.
-                            exhausted = test_timeout = True
-                            print('[实时诊断] 本机原测资源等待超时，停止领取原测，继续处理其他节点的失败用例。',
-                                  flush=True)
+                    if occupied:
+                        stalled = time.monotonic()
                     done, _ = wait(active, timeout=0.25, return_when=FIRST_COMPLETED) if active else (set(), set())
                     notify_live = bool(done and live is not None and live.prioritize_replay())
                     for future in done:
@@ -3074,6 +3120,8 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                         completed += 1
                         failed += record['status'] != 'pass'
                         infrastructure_errors += case_execution_error(record)
+                        if not active:
+                            next_notice = 0
                         outcome = self_check_status(record, record.get('no_diff'))
                         checks['diff_only'] += outcome == 'pass'
                         checks['self_check_failed'] += outcome == 'failed'
@@ -3081,8 +3129,8 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                         stalled = time.monotonic()
                         print(f'{hostname}: {completed}/{number or "ALL"} {entry["path"]} {record["status"]} '
                               f'PASS={completed - failed} non-PASS={failed}', flush=True)
-                    if not active and can_claim and not exhausted:
-                        time.sleep(0.25)
+                    if not active and not done and can_claim and not exhausted:
+                        STOP.wait(1 if ci else 0.25)
         finally:
             with contextlib.suppress(OSError):
                 heartbeat.unlink(missing_ok=True)
@@ -3090,8 +3138,6 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                 (scratch / local_name).unlink(missing_ok=True)
         if live is not None:
             live.drain()
-            if test_timeout and not STOP.is_set() and queue.pending_hint():
-                raise RuntimeError('resource admission timed out; unclaimed cases remain pending')
     atomic_json(output / 'complete.json', dict(session_record, claimed=claimed, completed=completed, failed=failed,
                                              infrastructure_errors=infrastructure_errors, peak_active=peak_active,
                                              finished_at=time.time(), interrupted=STOP.is_set()))
@@ -3393,6 +3439,14 @@ def show_progress(arguments):
     if checks:
         threshold = checks['stop_after_failures'] or '关闭'
         print(f"仅 Diff 失败={checks['diff_only']}  自检失败={checks['self_check_failed']}  停止阈值={threshold}")
+    if passed + failed < total:
+        for path in state_directory(active).glob('sessions/*/admission.json'):
+            with contextlib.suppress(FileNotFoundError):
+                info = load(path)
+                since = info.get('waiting_since')
+                if since and time.time() - (path.parent / 'testing').stat().st_mtime < 90:
+                    host = load(path.parent / 'started.json')['hostname']
+                    print(f"资源等待 {host} 已等待 {time.time() - since:.0f} 秒，自动重试  {info['error']}")
     if details.get('message'):
         print(details['message'])
     return 0
