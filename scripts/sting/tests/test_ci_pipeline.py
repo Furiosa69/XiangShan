@@ -174,6 +174,26 @@ class CIPipelineTests(unittest.TestCase):
             self.assertEqual(diagnose.call_args.kwargs['ai_slots'], 3)
             self.assertEqual([call.args[2] for call in load.call_args_list], ['gsim', 'gsim'])
 
+    def test_only_the_selected_ci_worker_starts_live_analysis(self):
+        self.settings['diagnosis_labels'][-1] = 'node-a'
+        config = self.config()
+        regression.write_json(self.root / 'config.json', config)
+        regression.write_json(self.root / 'build-identity.json', dict(artifacts=dict(nemu=dict(sha256='ref'))))
+        with patch.dict(os.environ, STING_CI='1', STING_SERVERS='node-a,node-b', STING_AI_SLOTS='3',
+                        STING_DIAGNOSIS_HOST='node-a'), patch.object(debug, 'bind_sources'), \
+                patch.object(regression, 'digest', return_value='ref'), patch.object(debug, 'load_profile'), \
+                patch.object(regression, 'SharedQueue') as queue, patch.object(regression, 'queue_preflight'), \
+                patch.object(debug, 'check_runner_model'), patch.object(debug, 'check_diagnosis') as check, \
+                patch.object(debug, 'LiveDiagnosis') as live, patch.object(regression, 'run_queue') as run:
+            queue.return_value.config = config
+            for server in ['node-b', 'node-a']:
+                with patch.object(debug.socket, 'gethostname', return_value=server + '.example.com'):
+                    debug.worker(argparse.Namespace(root=str(self.root), server=server))
+                self.assertIs(run.call_args.kwargs['live'], live.return_value if server == 'node-a' else None)
+            check.assert_called_once()
+            live.assert_called_once()
+            self.assertEqual(live.call_args.args[-1], 3)
+
     def test_diagnosis_rejects_a_different_runner_model_before_using_key(self):
         config = self.config()
         regression.write_json(self.root / 'config.json', config)
@@ -205,6 +225,21 @@ class CIPipelineTests(unittest.TestCase):
         self.assertTrue(all('slots' not in host for host in config['servers']))
         self.assertEqual(config['replay']['max_cases'], 10)
         self.assertEqual(config['servers'], self.settings['servers'])
+
+    def test_only_gsim_tests_get_a_lighter_reservation(self):
+        self.assertNotIn('test_reservation_gib', self.config()['resources'])
+        self.arguments.backend = 'gsim'
+        config = self.config()
+        self.assertEqual(config['resources']['test_reservation_gib'], 2)
+        self.assertEqual(config['resources']['memory_gib_per_test'], 16)
+        self.assertEqual(config['queue']['live_diagnosis'], 'debugger')
+        self.assertEqual(config['replay']['memory_gib'], 16)
+        self.settings['gsim_reservation_gib'] = 4
+        self.assertEqual(self.config()['resources']['test_reservation_gib'], 4)
+        for value in (0, True, 17, '4'):
+            self.settings['gsim_reservation_gib'] = value
+            with self.assertRaisesRegex(ValueError, 'reservation_gib'):
+                self.config()
 
     def test_only_unbounded_ci_enables_failure_limit(self):
         for num, threshold, effective in [(200, 5, 0), (0, 5, 5), (0, 0, 0)]:

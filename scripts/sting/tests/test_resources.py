@@ -93,6 +93,21 @@ class SimulationThreadTests(unittest.TestCase):
         self.available_kib = 2 * 1024 * 1024
         self.assertEqual(len(self.admit()['slots']), 2)
 
+    def test_mixed_replay_and_test_reservations_share_numa_and_global_capacity(self):
+        self.cached_node_memory()
+        self.config['simulation'] = dict(backend='gsim', threads=1)
+        replay = self.admit()['slots'][0]
+        self.config['resources']['memory_gib_per_test'] = 2
+        available = self.admit(active=[replay])
+        self.assertEqual(available['reserved_active_gib'], 16)
+        self.assertEqual(sum(s['node'] == replay['node'] for s in available['slots']), 6)
+        self.available_kib = 20 * 1024 ** 2
+        self.assertEqual(len(self.admit(active=[replay])['slots']), 2)
+        self.config['resources']['memory_gib_per_test'] = 16
+        self.assertEqual(len(self.admit(active=available['slots'][:2])['slots']), 1)
+        with self.assertRaisesRegex(RuntimeError, 'memory_slots=0'):
+            self.admit(active=available['slots'][:3])
+
     def test_thread_and_backend_validation(self):
         for value in [0, -1, True, 1.5, '8']:
             config = copy.deepcopy(self.config)

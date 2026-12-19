@@ -1131,9 +1131,7 @@ def capture(record, config, artifacts, profile, root, limits, deadline, remainin
     for destination, expected in expected_files:
         if ai_adapter.digest(directory / destination) != expected:
             raise ValueError('local replay staging hash mismatch')
-    debug = copy.deepcopy(config)
-    debug['simulation'] = dict(backend=profile['backend'], threads=profile['threads'])
-    debug['resources']['memory_gib_per_test'] = max(limits['memory_gib'], config['resources']['memory_gib_per_test'])
+    debug = replay_runtime(config, profile, limits)
     attempts = []
     monitoring_warnings = set()
     gsim = profile['backend'] == 'gsim'
@@ -1399,17 +1397,30 @@ def checkpoint_case(case_directory, checkpoint_root, evidence):
     return saved
 
 
-def admit_replays(config, profile, limits, disk, case_bytes, active, remaining, work, deadline):
+def replay_runtime(config, profile, limits):
     runtime = copy.deepcopy(config)
     runtime['simulation'] = dict(backend=profile['backend'], threads=profile['threads'])
     runtime['resources']['memory_gib_per_test'] = max(limits['memory_gib'],
                                                     config['resources']['memory_gib_per_test'])
+    return runtime
+
+
+def admit_replays(config, profile, limits, disk, case_bytes, active, remaining, work, deadline):
+    runtime = replay_runtime(config, profile, limits)
     requested = min(remaining, disk.capacity(case_bytes))
     if not requested:
         raise RuntimeError('disk guard: insufficient local scratch space for replay')
     if active:
         return regression.admit(runtime, active=active, requested=requested)
     return wait_for_admission(runtime, work, deadline, requested=requested)
+
+
+def exhausted_replay(record, profile, reason):
+    evidence = dict(status='unavailable', case_id=record['id'], waveform=None, error=reason)
+    if profile and profile.get('source_manifest'):
+        evidence.update(source_manifest=profile['source_manifest'],
+                        source_manifest_sha256=profile['source_manifest_sha256'])
+    return evidence
 
 
 def collect_local(directory, config, replay_slots=0):
@@ -1433,8 +1444,7 @@ def collect_local(directory, config, replay_slots=0):
     for case_id, saved in checkpoint.get('cases', {}).items():
         record = record_by_id.get(case_id)
         wave = saved.get('waveform') if isinstance(saved, dict) else None
-        if (record is None or not isinstance(saved, dict) or saved.get('status') != 'captured' or
-                not isinstance(wave, dict) or
+        if (record is None or not record.get('input_sha256') or not isinstance(saved, dict) or
                 saved.get('case_id') != case_id or saved.get('input_sha256') != record['input_sha256'] or
                 saved.get('seed') != record.get('seed') or
                 saved.get('original_emu', {}).get('sha256') != artifacts['emu']['sha256']):
@@ -1446,12 +1456,17 @@ def collect_local(directory, config, replay_slots=0):
         if backend not in profiles:
             profiles[backend] = load_profile(profile_path, config, backend)
         profile = profiles[backend]
+        if (saved.get('debug_emu_sha256') != profile['emu_sha256'] or
+                saved.get('nemu_sha256') != artifacts.get('nemu', {}).get('sha256') or
+                saved.get('source_manifest_sha256') != profile['source_manifest_sha256']):
+            continue
+        if saved.get('status') != 'captured' or not isinstance(wave, dict):
+            if regression.finalizing_live(config) and saved.get('status') == 'unavailable' and not wave:
+                evidence[case_id] = saved  # Capture already exhausted its attempts in this run.
+            continue
         path = Path(wave.get('path', ''))
         try:
-            if (saved.get('debug_emu_sha256') != profile['emu_sha256'] or
-                    saved.get('nemu_sha256') != artifacts.get('nemu', {}).get('sha256') or
-                    saved.get('source_manifest_sha256') != profile['source_manifest_sha256'] or
-                    path.is_symlink() or not path.resolve(strict=True).is_relative_to(checkpoint_root.resolve()) or
+            if (path.is_symlink() or not path.resolve(strict=True).is_relative_to(checkpoint_root.resolve()) or
                     not path.is_file() or path.stat().st_size != wave['bytes'] or
                     ai_adapter.digest(path) != wave['sha256']):
                 continue
@@ -1459,6 +1474,11 @@ def collect_local(directory, config, replay_slots=0):
             continue
         evidence[case_id] = saved
         consumed += path.stat().st_size
+    if regression.finalizing_live(config):
+        # Live completions may arrive in a different order from the frozen manifest.
+        # Count them first to preserve the case and byte limits across both jobs.
+        records.sort(key=lambda pair: pair[0]['id'] not in evidence)
+        consumed = max(consumed, checkpoint.get('live_wave_bytes', 0))
     deadline = (time.monotonic() + limits['total_timeout_seconds']
                 if limits['total_timeout_seconds'] is not None else None)
     processed = 0
@@ -1487,13 +1507,16 @@ def collect_local(directory, config, replay_slots=0):
                     if pending and consumed + reserved_bytes >= total_bytes:
                         break
                     backend = record.get('simulation', config.get('simulation', {})).get('backend', 'verilator')
+                    if index >= case_count or consumed >= total_bytes:
+                        reason = ('replay case/time budget exhausted or interrupted' if index >= case_count
+                                  else 'total waveform budget exhausted')
+                        evidence[record['id']] = exhausted_replay(record, profiles.get(backend), reason)
+                        processed += 1
+                        continue
                     item = dict(status='unavailable', case_id=record['id'], waveform=None)
                     try:
-                        if (index >= case_count or (deadline is not None and time.monotonic() >= deadline) or
-                                regression.STOP.is_set()):
+                        if (deadline is not None and time.monotonic() >= deadline) or regression.STOP.is_set():
                             raise RuntimeError('replay case/time budget exhausted or interrupted')
-                        if consumed >= total_bytes:
-                            raise RuntimeError('total waveform budget exhausted')
                         profile_path = limits['profiles'].get(backend)
                         if not profile_path:
                             raise RuntimeError(f'no sealed trace-capable {backend} debug profile configured')
@@ -1532,7 +1555,7 @@ def collect_local(directory, config, replay_slots=0):
                         pending[future] = (record, allowance, slot)
                         reserved_bytes += allowance
                         regression.report_progress(directory, 'waveform_replay',
-                            f'并行波形重放：已提交 {index + 1} 例，进行中 {len(pending)} 例；尚未开始 AI 模型分析。',
+                            f'并行波形重放：已提交 {index + 1} 例，进行中 {len(pending)} 例。',
                             submitted=index + 1, active=len(pending), completed=index + 1 - len(pending),
                             work_dir=str(work))
                     except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as error:
@@ -1574,7 +1597,7 @@ def collect_local(directory, config, replay_slots=0):
                           flush=True)
                 regression.report_progress(directory, 'waveform_replay',
                     f'波形重放已处理 {processed - len(pending)}/{processed} 例，进行中 {len(pending)} 例；'
-                    '尚未开始 AI 模型分析。', completed=processed - len(pending), active=len(pending),
+                    '完成后核对 AI 诊断。', completed=processed - len(pending), active=len(pending),
                     work_dir=str(work))
     regression.write_json(work / 'index.json', dict(run=regression.output_directory(directory).name, cases=evidence,
                                                       waveform_bytes=consumed))
@@ -1640,17 +1663,20 @@ def collect_saved(directory, config):
     return results
 
 
+def logs_only_evidence(record, profile):
+    return dict(status='logs_only', waveform=None, case_id=record['id'],
+                source_manifest=profile['source_manifest'],
+                source_manifest_sha256=profile['source_manifest_sha256'],
+                error='Waveform was not requested at build time; logs/source diagnosis only.')
+
+
 def collect(directory, config, replay_slots=0):
     limits = replay_settings(config)
     if not limits['enabled']:
         profile_path = config.get('simulation', {}).get('build_profile')
         if profile_path:
             profile = load_profile(profile_path, config, config['simulation']['backend'])
-            return {record['id']: dict(status='logs_only', waveform=None, case_id=record['id'],
-                        source_manifest=profile['source_manifest'],
-                        source_manifest_sha256=profile['source_manifest_sha256'],
-                        error='Waveform was not requested at build time; logs/source diagnosis only.')
-                    for record, _ in failure_records(directory)}
+            return {record['id']: logs_only_evidence(record, profile) for record, _ in failure_records(directory)}
         return {}
     try:
         return collect_local(directory, config, replay_slots=replay_slots)
@@ -2635,8 +2661,13 @@ def write_readme(directory, entries, complete, snapshot, secret, *, live_total=N
     return readme
 
 
+def case_name(path):
+    stem = re.sub(r'\.elf(?:\.zst)?$', '', Path(path).name)
+    return re.sub(r'[^A-Za-z0-9_.-]', '_', stem)[:64].strip('.') or 'case'
+
+
 def export(directory, groups, diagnoses, config, context, snapshot=None, replay_evidence=None, *,
-           verify_fixes=False, analyze=None):
+           verify_fixes=False, analyze=None, preview=None):
     directory = regression.state_directory(directory)
     public = regression.output_directory(directory)
     members = {member: group['fingerprint'] for group in groups for member in group['members']}
@@ -2651,19 +2682,21 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
     failures.mkdir()
     logs_only = (bool(config.get('simulation', {}).get('build_profile')) and not replay_settings(config)['enabled'])
     copies, published, ready = {}, {}, {}
+    records = failure_records(directory)
+    if preview is not None:
+        record, source, (copies, published, ready), live_total = preview
+        records = [(record, source)]
     pending_repairs = []
     cases = {}
     floor = config.get('resources', {}).get('minimum_disk_free_gib', 1)
     artifacts_path = directory / 'artifacts.json'
     artifacts = json.loads(artifacts_path.read_text()) if artifacts_path.is_file() else None
     secret = os.environ.get(config['ai'].get('api_key_env', 'SUB2API_API_KEY'), '')
-    for record, record_path in failure_records(directory):
+    for record, record_path in records:
         identity = (record['id'], record['path'])
         if record['id'] in cases:
             raise ValueError('duplicate failure in delivery')
-        basename = Path(record['path']).name
-        stem = re.sub(r'\.elf(?:\.zst)?$', '', basename)
-        safe = re.sub(r'[^A-Za-z0-9_.-]', '_', stem)[:64].strip('.') or 'case'
+        safe = case_name(record['path'])
         target = failures / safe
         if target.exists():
             suffix = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
@@ -2779,7 +2812,7 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
             write_report()
 
         # Long isolated builds must not hold up publication of other AI results.
-        if analyze and verify_fixes and '```sting-fix' in text and 'error' not in diagnosis:
+        if (analyze or preview is not None) and verify_fixes and '```sting-fix' in text and 'error' not in diagnosis:
             facts['repair'] = dict(status='pending', files={}, reason='等待核对修复候选，核验通过后将隔离编译并复测原例')
             pending_repairs.append((target, verify, facts))
             write_report()
@@ -2804,6 +2837,14 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
                     facts=facts,
                     execution_complete=execution_complete, ci_delivery_complete=ci_delivery_complete,
                     complete=execution_complete and causal_complete)
+
+    if preview is not None:
+        # Live reports never trigger a build while the worker holds the host lock.
+        entry = prepare_case(*next(iter(cases.values())), diagnoses[0])
+        publish_case(public, entry, published, floor)
+        ready[entry['id']] = entry
+        write_readme(public, list(ready.values()), False, {}, secret, live_total=live_total)
+        return
 
     def update_index():
         entries = [ready[key] for key in cases if key in ready]
@@ -3322,6 +3363,8 @@ def runtime_config(settings, root, commit, arguments):
     config['scheduling']['history_summaries'] = []
     profile = str(root / 'profile.json')
     backend = getattr(arguments, 'backend', 'verilator')
+    if backend == 'gsim':
+        config['resources']['test_reservation_gib'] = settings.get('gsim_reservation_gib', 2)
     config['simulation'] = dict(backend=backend, threads=1 if backend == 'gsim' else 'auto', build_profile=profile)
     config['queue'] = dict(name='tests', compact_output=True, filelist='filelist.txt',
                            initialization_timeout_seconds=300, stop_after_failures=arguments.stop_after_failures)
@@ -3334,6 +3377,7 @@ def runtime_config(settings, root, commit, arguments):
     if not arguments.trace:
         config['ai']['waveform_rounds'] = 0
     config['queue']['archive_failure_logs'] = True
+    config['queue']['live_diagnosis'] = settings['diagnosis_labels'][-1]
     config['staging']['failure_log_bytes'] = config['execution']['max_log_mib'] * 1024 * 1024
     config['replay'].update(enabled=arguments.trace, profiles={backend: profile},
                             mode='window' if backend == 'gsim' else 'auto',
@@ -3988,6 +4032,251 @@ def compile_checkout(settings, root, arguments):
     return identity
 
 
+class LiveDiagnosis:
+    """One scheduler on the diagnosis worker, under the worker's host lock."""
+
+    def __init__(self, queue, profile, ai_slots):
+        self.queue, self.profile, self.ai_slots = queue, profile, ai_slots
+        self.host = queue.config['queue']['live_diagnosis']
+        self.state, self.config = queue.directory, queue.config
+        self.limits = replay_settings(self.config)
+        self.replay_config = replay_runtime(self.config, profile, self.limits)
+        self.capacity = regression.worker_count(self.limits['max_cases'], self.limits.get('slots', 0))
+        self.case_bytes = self.limits['max_case_disk_mib'] * 1024 ** 2
+        self.remaining = self.limits['max_total_wave_mib'] * 1024 ** 2
+        self.entries = {entry['id']: entry for entry in queue.entries}
+        self.names = set()
+        self.collisions = set()
+        for entry in queue.entries:
+            name = case_name(entry['path'])
+            if name in self.names:
+                self.collisions.add(name)
+            self.names.add(name)
+        self.seen, self.waiting = set(), {}
+        self.replaying, self.analyzing, self.writing = {}, {}, set()
+        self.publication = {}, {}, {}
+        self.completed = self.failed = self.submitted = 0
+        self.next_scan = self.next_log = self.next_admission = 0
+        self.blocked_since = None
+
+    def start(self, stack, disk):
+        stack.enter_context(ai_adapter.locked(self.state / 'diagnosis.lock', nonblocking=True))
+        self.disk = disk
+        self.checkpoints = self.state / 'replay-checkpoints'
+        self.checkpoints.mkdir(exist_ok=True)
+        self.index = self.state / 'replay-checkpoint.json'
+        if self.index.exists():
+            # On a restarted worker, leave revalidation and resumption to the final job.
+            raise RuntimeError('已有重放检查点')
+        self.saved = {}
+        self.used_bytes = 0
+        self.work = Path(tempfile.mkdtemp(prefix='sting-replay-', dir=disk.root))
+        self.analyze = regression.case_analyzer(self.state, self.config, (), live=True)
+        self.writer = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=1))
+        self.ai = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=self.ai_slots))
+        self.replays = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=self.capacity))
+        print(f'[诊断] 开启逐例并行诊断，重放并发 {self.limits.get("slots") or "自动"}，AI 并发 {self.ai_slots}', flush=True)
+
+    def discover(self):
+        # Scan only failure notifications, never all 200k claims on each tick.
+        inbox = self.state / 'diagnosis-ready'
+        for marker in inbox.glob('*'):
+            key = marker.name
+            if key in self.seen or key not in self.entries:
+                continue
+            path = self.state / 'claims' / key[:2] / key / 'result.json'
+            if not path.is_file():
+                continue
+            record = regression.load(path)
+            if record['id'] != key or record['path'] != self.entries[key]['path']:
+                raise ValueError('diagnosis notification does not match the frozen manifest')
+            self.seen.add(key)
+            self.next_log = 0
+            if record['status'] in ('pass', 'interrupted'):
+                continue
+            if regression.needs_no_diff(record) and 'no_diff' not in record:
+                continue  # A legacy result needs a self-check in the final job.
+            print(f'[实时诊断] {record["path"]} 由 {record["hostname"]} 分配至 {self.host}。', flush=True)
+            if not self.limits['enabled']:
+                self.submit_ai(record, path, logs_only_evidence(record, self.profile))
+            elif self.submitted + len(self.waiting) < self.limits['max_cases']:
+                self.waiting[key] = (record, path)
+            else:
+                self.submit_without_wave(record, path, 'replay case/time budget exhausted or interrupted')
+
+    def submit_without_wave(self, record, path, reason):
+        # Match the final collector's evidence so a completed diagnosis is reusable.
+        print(f'[实时诊断] {record["path"]} 无可用波形额度，先分析日志。', flush=True)
+        self.submit_ai(record, path, exhausted_replay(record, self.profile, reason))
+
+    def prioritize_replay(self):
+        # Leave room for the next replay as running simulations finish. Once
+        # the replay pool is full, spare cores can still admit ordinary tests.
+        return bool(self.waiting and self.remaining > 0 and len(self.replaying) < self.capacity)
+
+    def submit_ai(self, record, path, evidence):
+        group = regression.case_group(record, path, evidence, record.get('no_diff'))
+        future = self.ai.submit(self.analyze, group, record['path'])
+        self.analyzing[future] = (record, path, group)
+
+    def dispatch(self, active):
+        if self.remaining <= 0 and not self.replaying:
+            # In-flight reservations may still return unused bytes. Only fall
+            # back once the total budget has actually been consumed.
+            while self.waiting and not regression.STOP.is_set():
+                record, path = self.waiting.pop(next(iter(self.waiting)))
+                self.submit_without_wave(record, path, 'total waveform budget exhausted')
+        if not self.prioritize_replay():
+            self.blocked_since = None
+            return
+        room = min(len(self.waiting), self.capacity - len(self.replaying),
+                   self.disk.capacity(self.case_bytes))
+        # Never wait for admission here: the same event loop must reap simulations.
+        try:
+            if not room:
+                raise RuntimeError('no scratch space for replay')
+            snapshot = regression.admit(self.replay_config, active=active, requested=room)
+        except RuntimeError:
+            now = time.monotonic()
+            if self.blocked_since is None:
+                self.blocked_since = now
+            if now - self.blocked_since >= self.config['resources']['admission_timeout_seconds']:
+                # A busy host can still analyze archived logs. Final collection
+                # will retry the replay and re-analyze if new evidence arrives.
+                self.analyze_blocked()
+            return
+        self.blocked_since = None
+        slots = snapshot['slots']
+        allowance = min(self.limits['max_wave_mib'] * self.limits['max_attempts'] * 1024 ** 2,
+                        self.remaining // len(slots))
+        if not allowance:
+            return
+        for slot in slots:
+            if regression.STOP.is_set():
+                break
+            key = next(iter(self.waiting))
+            record, path = self.waiting[key]
+            self.disk.reserve(self.case_bytes)
+            try:
+                future = self.replays.submit(capture, record, self.config, self.queue.artifacts,
+                                             self.profile, self.work, self.limits, None, allowance,
+                                             dict(snapshot, slots=[slot]))
+            except Exception:
+                self.disk.release(self.case_bytes)
+                raise
+            self.replaying[future] = (record, path, slot, allowance)
+            del self.waiting[key]
+            self.submitted += 1
+            self.remaining -= allowance
+
+    def analyze_blocked(self):
+        self.blocked_since = None
+        while self.waiting and not regression.STOP.is_set():
+            record, path = self.waiting.pop(next(iter(self.waiting)))
+            print(f'[实时诊断] {record["path"]} 重放资源不足，先分析日志和源码，汇总时补采波形。', flush=True)
+            evidence = exhausted_replay(record, self.profile, 'replay resources unavailable during testing')
+            self.submit_ai(record, path, evidence)
+
+    def finish_replay(self, future):
+        record, path, _, allowance = self.replaying.pop(future)
+        self.disk.release(self.case_bytes)
+        self.next_admission = 0
+        case = self.work / record['id']
+        used = sum(p.stat().st_size for p in case.rglob('*') if p.is_file() and p.suffix in ('.fst', '.vcd'))
+        self.remaining += allowance - used
+        self.used_bytes += used
+        if regression.STOP.is_set():
+            return
+        try:
+            outcome = future.result()
+        except ERRORS as error:
+            print(f'[实时诊断] {record["path"]} 重放异常，先分析已归档证据。{error}', flush=True)
+            self.submit_ai(record, path, exhausted_replay(record, self.profile, 'live replay failed'))
+            return
+        saved = checkpoint_case(case, self.checkpoints, outcome)
+        status = '未采到波形'
+        if saved['status'] == 'captured':
+            wave = saved['waveform']
+            target = Path(wave['path'])
+            if (not target.resolve(strict=True).is_relative_to(self.checkpoints.resolve() / record['id'])
+                    or target.is_symlink() or target.stat().st_size != wave['bytes']
+                    or ai_adapter.digest(target) != wave['sha256']):
+                raise ValueError('live waveform checkpoint verification failed')
+            status = '波形已保存'
+        self.saved[record['id']] = saved
+        regression.write_json(self.index, dict(cases=self.saved, live_wave_bytes=self.used_bytes))
+        print(f'[重放结果] {record["path"]} {status}，进入 AI 队列。', flush=True)
+        self.submit_ai(record, path, saved)
+
+    def publish(self, record, path, group, item):
+        if case_name(record['path']) in self.collisions:
+            return  # Final export resolves colliding names in manifest order.
+        export(self.state, [group], [item], self.config, regression.diagnosis_context,
+               replay_evidence={record['id']: group['replay']}, verify_fixes=True,
+               preview=(record, path, self.publication, len(self.seen)))
+
+    def reap(self):
+        for tasks in (self.replaying, self.analyzing, self.writing):
+            for future in list(tasks):
+                if not future.done():
+                    continue
+                try:
+                    if tasks is self.replaying:
+                        self.finish_replay(future)
+                    elif tasks is self.analyzing:
+                        record, path, group = tasks.pop(future)
+                        item = future.result()
+                        self.completed += 1
+                        self.failed += 'error' in item
+                        self.writing.add(self.writer.submit(self.publish, record, path, group, item))
+                    else:
+                        tasks.remove(future)
+                        future.result()
+                except Exception as error:
+                    print(f'[诊断] 逐例处理异常，汇总时补查。{error}', flush=True)
+                self.next_log = 0
+
+    def poll(self, active, *, force=False):
+        self.reap()
+        now = time.monotonic()
+        if not regression.STOP.is_set():
+            try:
+                if force or now >= self.next_scan:
+                    self.next_scan = now + 1
+                    self.discover()
+                if self.waiting and (force or now >= self.next_admission):
+                    self.next_admission = now + 2
+                    self.dispatch(active + [slot for _, _, slot, _ in self.replaying.values()])
+                if self.seen and now >= self.next_log:
+                    self.next_log = now + 30
+                    running = sum(f.running() for f in self.analyzing)
+                    regression.report_progress(self.state, 'pipeline',
+                        f'诊断节点 {self.host}，重放进行中 {len(self.replaying)}，待重放 {len(self.waiting)}，'
+                        f'AI 分析已完成 {self.completed}，其中失败 {self.failed}，进行中 {running}，'
+                        f'排队 {len(self.analyzing) - running}，已发布 {len(self.publication[2])}。')
+            except ERRORS as error:
+                print(f'[诊断] 并行调度异常，保留原测。{error}', flush=True)
+        return [slot for _, _, slot, _ in self.replaying.values()]
+
+    def drain(self):
+        # A lost worker must not strand the controller. The final job reconciles
+        # any late/missing notifications against all terminal records.
+        while not regression.STOP.is_set():
+            peers = False
+            for path in (self.state / 'sessions').glob('*/testing'):
+                with contextlib.suppress(FileNotFoundError):
+                    if time.time() - path.stat().st_mtime < 90:
+                        peers = True
+                        break
+            idle = not (peers or self.replaying or self.analyzing or self.writing)
+            self.poll([], force=idle)
+            if idle and not (self.replaying or self.analyzing or self.writing):
+                if not self.waiting:
+                    break
+                self.analyze_blocked()
+            regression.STOP.wait(1)
+
+
 def worker(arguments):
     root = Path(arguments.root)
     bind_sources(root)
@@ -3995,7 +4284,7 @@ def worker(arguments):
     actual = socket.gethostname().split('.')[0]
     if arguments.server.split('.')[0] != actual:
         raise ValueError(f'runner host mismatch: expected {arguments.server}, got {actual}')
-    load_profile(root / 'profile.json', config, config['simulation']['backend'])
+    profile = load_profile(root / 'profile.json', config, config['simulation']['backend'])
     identity = regression.load(root / 'build-identity.json')
     if regression.digest(config['paths']['nemu']) != identity['artifacts']['nemu']['sha256']:
         raise ValueError('NEMU changed after build')
@@ -4005,7 +4294,19 @@ def worker(arguments):
     if not any(server['name'].split('.')[0] == actual for server in config['servers']):
         raise ValueError('runner is not in the configured server list')
     regression.queue_preflight(runtime)
-    return regression.run_queue(queue, runtime, 0, slots=config['execution'].get('slots', 0), ci=True)
+    live = None
+    if (os.environ.get('STING_CI') and config['queue'].get('live_diagnosis') == actual
+            and routes()['diagnosis_labels'][-1] == actual):
+        try:
+            if queue.config['ai'] != config['ai'] or queue.config['dut'] != config['dut']:
+                raise ValueError('diagnosis settings differ from the frozen build')
+            check_runner_model(queue.config)
+            check_diagnosis(queue.config['ai'])
+            slots = regression.positive(os.environ.get('STING_AI_SLOTS', str(regression.DEFAULT_AI_SLOTS)))
+            live = LiveDiagnosis(queue, profile, slots)
+        except (OSError, KeyError, RuntimeError, ValueError, argparse.ArgumentTypeError) as error:
+            print(f'[诊断] 并行诊断未启动，保留测试并在 diagnose 阶段补查。{error}', flush=True)
+    return regression.run_queue(queue, runtime, 0, slots=config['execution'].get('slots', 0), ci=True, live=live)
 
 
 def preserve_waves(directory):
@@ -4033,6 +4334,12 @@ def preserve_waves(directory):
         readme.write_text(text)
 
 
+def check_runner_model(config):
+    local = regression.runner_config(DEPLOYMENT)['ai']
+    if any(config['ai'][key] != local[key] for key in ('base_url', 'model')):
+        raise ValueError('AI gateway or model differs between build and diagnosis runners')
+
+
 def diagnose_ci(arguments):
     root = Path(arguments.root)
     bind_sources(root)
@@ -4040,9 +4347,7 @@ def diagnose_ci(arguments):
     config = regression.load(root / 'config.json')
     load_profile(root / 'profile.json', config, config['simulation']['backend'])
     if os.environ.get('STING_CI'):
-        local = regression.runner_config(DEPLOYMENT)['ai']
-        if any(config['ai'][key] != local[key] for key in ('base_url', 'model')):
-            raise ValueError('AI gateway or model differs between build and diagnosis runners')
+        check_runner_model(config)
     if not regression.diagnosis_key(config['ai']):
         raise ValueError('diagnosis runner is missing the configured API key')
     ai_adapter.load_debug_skill()

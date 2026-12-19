@@ -94,6 +94,7 @@
       "OpenXiangShan/LibCheckpointAlpha": "5169da768d18f4682a489eaabe7c071df6d6ef88",
       "ucb-bar/berkeley-softfloat-3": "7ba7965422693f5f45b41378481f25916673d3b1"
     },
+    "gsim_reservation_gib": 2,
     "compiler_jobs": 8
   },
   "fault_injection_profile": {

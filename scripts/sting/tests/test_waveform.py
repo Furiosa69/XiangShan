@@ -224,6 +224,127 @@ class WaveformTests(unittest.TestCase):
         self.path.write_text(VCD.replace('00100000', '00000000'))
         self.assertIn('identity changed', ai_adapter.waveform_action(request, evidence)['error'])
 
+    def test_diagnosis_reuses_extraction_but_not_clock_view_or_mutable_evidence(self):
+        cache = ai_adapter.WaveformCache()
+        self.addCleanup(cache.close)
+        payload = dict(replay=self.evidence())
+        state = dict(wave_cache=cache)
+        action = dict(action='waveform', reason='read', signals=['TOP.clock'], start=1, end=20)
+        with patch.object(ai_adapter, 'digest', wraps=ai_adapter.digest) as digest, \
+                patch.object(ai_adapter, 'extract', wraps=ai_adapter.extract) as extract:
+            first = ai_adapter.tool_action(action, state, payload)
+            first['events'].clear()
+            clock = ai_adapter.tool_action(dict(action, clock='TOP.clock', reason='clock'), state, payload)
+            self.assertEqual(clock['clock']['observed_rising_ticks'], [5, 15])
+            timeline = ai_adapter.tool_action(dict(action, view='timeline', sample_on='changes'), state, payload)
+            self.assertEqual(len(timeline['timeline']['samples']), 4)
+            self.assertNotIn('clock', timeline)
+            self.assertIn('reason', ai_adapter.tool_action(dict(action, reason=''), state, payload)['error'])
+            self.assertEqual(extract.call_count, 1)
+            for change in [dict(start=2), dict(end=15), dict(max_events=1), dict(catalog=True),
+                           dict(signals=['TOP.alu.result*'])]:
+                request = dict(action, **change)
+                result = ai_adapter.tool_action(request, state, payload)
+                self.assertNotIn('error', result)
+                self.assertEqual(result, ai_adapter.tool_action(request, state, payload))
+            self.assertEqual(extract.call_count, 6)
+            self.assertEqual(digest.call_count, 13 + 6)  # every query, plus a post-read check on misses
+            self.assertIn('invalid', ai_adapter.tool_action(dict(action, start=True), state, payload)['error'])
+
+    def test_wave_cache_rechecks_same_size_rewrites_replacements_and_expected_digest(self):
+        cache = ai_adapter.WaveformCache()
+        self.addCleanup(cache.close)
+        evidence = self.evidence()
+        request = dict(reason='read', signals=['TOP.alu.result*'])
+        def query(info):
+            return ai_adapter.waveform_action(request, info, cache=cache)
+        self.assertNotIn('error', query(evidence))
+        self.assertIn('identity changed', query(dict(waveform=dict(evidence['waveform'], sha256='0' * 64)))['error'])
+        self.assertNotIn('error', query(evidence))
+        stamp = self.path.stat().st_mtime_ns
+        self.path.write_text(VCD.replace('00100000', '10100000'))
+        os.utime(self.path, ns=(stamp, stamp))
+        self.assertIn('identity changed', query(evidence)['error'])
+        new = self.evidence()
+        self.assertEqual(query(new)['events'][1]['value'], '10100000')
+        replacement = self.root / 'swap.vcd'
+        replacement.write_text(VCD)
+        os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(self.path)
+        self.assertIn('identity changed', query(new)['error'])
+        self.assertNotIn('error', query(evidence))
+        self.path.rename(replacement)
+        self.path.symlink_to(replacement)
+        self.assertIn('identity changed', query(evidence)['error'])
+
+    def test_wave_cache_rejects_mid_read_change_retries_errors_and_bounds_results(self):
+        cache = ai_adapter.WaveformCache()
+        self.addCleanup(cache.close)
+        request = dict(reason='read', signals=['TOP.clock'])
+        evidence = self.evidence()
+        def query(**options):
+            return ai_adapter.waveform_action(dict(request, **options), evidence, cache=cache)
+        original = ai_adapter.extract
+        def replace_during_read(*args, **kwargs):
+            result = original(*args, **kwargs)
+            stamp = self.path.stat().st_mtime_ns
+            self.path.write_text(VCD.replace('00100000', '10100000'))
+            os.utime(self.path, ns=(stamp, stamp))
+            return result
+        with patch.object(ai_adapter, 'extract', side_effect=replace_during_read):
+            self.assertIn('identity changed', query()['error'])
+        self.assertFalse(cache.results)
+        self.path.write_text(VCD)
+        with patch.object(ai_adapter, 'extract', side_effect=RuntimeError('timeout')):
+            self.assertIn('timeout', query()['error'])
+        for tick in range(65):
+            self.assertNotIn('error', query(start=tick))
+        self.assertEqual(len(cache.results), 64)
+        with patch.object(ai_adapter, 'extract', wraps=original) as extract:
+            query(start=64)
+            query(start=0)
+            self.assertEqual(extract.call_count, 1)
+
+    def test_wave_cache_separates_gsim_scan_from_commit_transactions(self):
+        self.path = self.gsim_fixture()
+        info = dict(self.evidence(), debug_simulation=dict(backend='gsim'))
+        action = dict(view='gsim-commit', wdest=22, reason='commit')
+        cache = ai_adapter.WaveformCache()
+        self.addCleanup(cache.close)
+        with patch.object(ai_adapter, 'extract', wraps=ai_adapter.extract) as extract:
+            scan = ai_adapter.waveform_action(action, info, scan_only=True, cache=cache)
+            full = ai_adapter.waveform_action(action, info, cache=cache)
+            self.assertTrue(scan['destination_scan']['sparse_samples'])
+            self.assertFalse(scan['transactions'])
+            self.assertTrue(full['transactions'])
+            self.assertEqual(extract.call_count, 4)  # one catalog, two destination reads, one lane
+            self.assertEqual(full, ai_adapter.waveform_action(action, info, cache=cache))
+            self.assertEqual(extract.call_count, 4)
+
+    @unittest.skipUnless(shutil.which('vcd2fst'), 'GTKWave converter unavailable')
+    def test_native_index_matches_direct_queries_and_supports_uncached_fallback(self):
+        if not ai_adapter.native_reader():
+            self.skipTest('native fstapi unavailable')
+        target = self.root / 'wave.fst'
+        subprocess.run(['vcd2fst', str(self.path), str(target)], check=True, capture_output=True, timeout=10)
+        self.path = target
+        evidence = self.evidence()
+        cache = ai_adapter.WaveformCache()
+        self.addCleanup(cache.close)
+        for request in [dict(catalog=True, signals=['*.clock']), dict(signals=['TOP.a?u.result[7:0]']),
+                        dict(signals=['TOP.[ac]*', '*result', '*absent'], catalog=True),
+                        dict(signals=['TOP.clock', '*alu.*'], start=5, end=16, max_events=2)]:
+            result = ai_adapter.waveform_action(dict(request, reason='query'), evidence, cache=cache)
+            self.assertIsNotNone(cache.index)
+            self.assertEqual(result, ai_adapter.extract(target, request['signals'],
+                **{k: v for k, v in request.items() if k != 'signals'}))
+        index = cache.index
+        cache.close()
+        self.assertTrue(index.closed)
+        with patch.object(ai_adapter.tempfile, 'TemporaryFile', side_effect=OSError('no space')):
+            fallback = ai_adapter.waveform_action(dict(request, reason='query'), evidence, cache=cache)
+        self.assertEqual(result, fallback)
+
     def test_prefetch_rechecks_identity_before_using_numbers(self):
         evidence = self.evidence()
         evidence['inventory'] = ai_adapter.extract(self.path, [])

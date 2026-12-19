@@ -72,6 +72,25 @@ class ReplayTests(unittest.TestCase):
                 debug.collect_saved(self.root, self.config)
             execute.assert_not_called()
 
+    def test_final_job_accounts_for_live_replays_out_of_manifest_order(self):
+        _, saved = self.saved_fixture()
+        self.config['queue']['live_diagnosis'] = 'node-a'
+        self.config['replay'].update(max_cases=1, profiles=dict(verilator='fixture'))
+        saved.update(status='unavailable', waveform=None)
+        other = dict(self.record, id='b' * 24)
+        regression.write_json(self.root / 'replay-checkpoint.json', dict(cases={self.record['id']: saved}))
+        with patch.dict(os.environ, STING_CI='1', GITHUB_JOB='diagnose'), \
+                patch.object(debug, 'load_profile', return_value=self.profile), \
+                patch.object(debug, 'failure_records', return_value=[(other, None), (self.record, None)]), \
+                patch.object(regression, 'local_scratch', return_value=self.root), \
+                patch.object(debug, 'capture') as capture:
+            result = debug.collect_local(self.root, self.config)
+            capture.assert_not_called()
+            self.assertIn('budget exhausted', result[other['id']]['error'])
+            self.assertEqual(result[self.record['id']], saved)
+            os.environ.pop('GITHUB_JOB')
+            self.assertFalse(regression.finalizing_live(self.config))
+
     def test_saved_no_diff_replay_does_not_require_nemu(self):
         _, evidence = self.saved_fixture()
         self.config['execution']['diff'] = False

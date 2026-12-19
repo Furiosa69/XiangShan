@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import multiprocessing
 import os
@@ -80,6 +81,257 @@ class SharedQueueTests(unittest.TestCase):
                 with patch.object(regression, 'run_case', side_effect=run_case):
                     return regression.run_queue(queue, config, number)
             return regression.run_queue(queue, config, number)
+
+    def test_live_queue_replays_peer_result_while_testing_and_reuses_both_checkpoints(self):
+        self.cases(2)
+        self.config['queue'].update(live_diagnosis='node-a', compact_output=True)
+        self.config['resources'].update(memory_gib_per_test=16, test_reservation_gib=2)
+        self.config['replay'].update(enabled=True, slots=1, max_case_disk_mib=1, profiles=dict(verilator='trace'))
+        queue = self.queue()
+        profile = dict(backend='verilator', threads=1, emu_sha256='trace', source_manifest_sha256='source')
+        live = debug.LiveDiagnosis(queue, profile, 1)
+        peer = dict(session='remote', hostname='peer')
+        first = queue.claim(peer)
+        self.assertFalse((queue.directory / 'diagnosis-ready').exists())
+        ai_done = threading.Event()
+        reservations = []
+        observed = []
+
+        def admit(config, active, requested):
+            gib = config['resources']['memory_gib_per_test']
+            reservations.append((gib, [s['reservation_gib'] for s in active]))
+            return dict(slots=[dict(self.slot, reservation_gib=gib, cpu=gib)])
+
+        def simulate(config, entry, *args):
+            observed.append(config['resources']['memory_gib_per_test'])
+            queue.finish(first, peer, dict(id=first['id'], path=first['path'], seed=1, input_sha256='input',
+                status='failed', evidence='t3 different at pc = 0x8000, right = 0x1, wrong = 0x2',
+                attempts=[dict(status='failed', command=['--diff'], log_path='missing.log')],
+                elapsed_seconds=1, no_diff=dict(status='pass')))
+            if not ai_done.wait(10):
+                raise RuntimeError('live analysis waited for the last test')
+            return dict(id=entry['id'], path=entry['path'], status='pass', elapsed_seconds=2,
+                        attempts=[dict(returncode=0, evidence='HIT GOOD TRAP', log_path='missing.log')])
+
+        def capture(record, config, artifacts, profile, work, *args):
+            case = work / record['id']
+            case.mkdir()
+            wave = case / 'waveform.fst'
+            wave.write_bytes(b'test-wave')
+            return dict(status='captured', same_difference=True, case_id=record['id'], input_sha256='input',
+                        seed=1, original_emu=artifacts['emu'], debug_emu_sha256='trace',
+                        nemu_sha256=artifacts['nemu']['sha256'], source_manifest_sha256='source',
+                        waveform=dict(format='fst', path=str(wave), bytes=9, sha256=regression.digest(wave)))
+
+        original = ai_adapter.unavailable_report
+
+        def on_report(*args, **kwargs):
+            ai_done.set()
+            return original(*args, **kwargs)
+
+        with patch.object(regression, 'admit', side_effect=admit), \
+                patch.object(regression, 'run_checked_case', side_effect=simulate), \
+                patch.object(debug, 'capture', side_effect=capture) as replay, \
+                patch.object(debug, 'load_profile', return_value=profile), \
+                patch.object(ai_adapter, 'unavailable_report', side_effect=on_report) as adapter, \
+                patch.object(debug, 'render_report', return_value='mock report'), \
+                patch.object(regression, 'local_scratch', return_value=self.root), \
+                patch.object(debug, 'deliver', return_value=dict(status='complete', files={})):
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, slots=1, ci=True, live=live), 0)
+            self.assertTrue(ai_done.is_set())
+            self.assertEqual(observed, [16])
+            self.assertIn((16, [2]), reservations)
+            self.assertEqual(live.disk.reserved, 0)
+            self.assertEqual(queue.status()['diff_only'], 1)
+            report = queue.directory.parent / 'failures/0000'
+            self.assertEqual((report / 'waveform.fst').read_bytes(), b'test-wave')
+            self.assertEqual((report / 'analysis.md').read_text().strip(), 'mock report')
+            self.assertEqual(regression.load(queue.directory / 'diagnosis-progress.json')['phase'], 'pipeline')
+            regression.diagnose(queue.directory, allow_incomplete=True)
+            replay.assert_called_once()
+            adapter.assert_called_once()
+            self.assertEqual(regression.load(queue.directory / 'diagnosis.partial.json')['summary']['total'], 1)
+
+    def test_busy_diagnosis_host_gives_replay_first_use_of_released_slots(self):
+        self.cases(4)
+        self.config['queue']['live_diagnosis'] = 'node-a'
+        self.config['replay'].update(enabled=True, slots=1, max_case_disk_mib=1)
+        queue = self.queue()
+        profile = dict(backend='verilator', threads=1)
+        live = debug.LiveDiagnosis(queue, profile, 1)
+        release_second = threading.Event()
+        events = []
+
+        def admit(config, active, requested):
+            if config is live.replay_config:
+                if active:
+                    # The first freed slot is insufficient for replay.
+                    release_second.set()
+                    raise RuntimeError('waiting for more memory')
+                events.append('replay')
+                return dict(slots=[self.slot])
+            events.append('tests')
+            return dict(slots=[dict(self.slot, cpu=i) for i in range(requested)])
+
+        def simulate(config, entry, *args):
+            if entry == queue.entries[1]:
+                release_second.wait(4)
+            failed = entry == queue.entries[0]
+            return dict(id=entry['id'], path=entry['path'], status='failed' if failed else 'pass',
+                        attempts=[], elapsed_seconds=1)
+
+        def capture(record, *args):
+            raise RuntimeError('replay failed after admission')
+
+        with patch.object(regression, 'admit', side_effect=admit), \
+                patch.object(regression, 'run_checked_case', side_effect=simulate), \
+                patch.object(debug, 'capture', side_effect=capture), patch.object(live, 'publish'), \
+                patch.object(regression, 'case_analyzer', return_value=lambda *_: {}):
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, slots=2, ci=True, live=live), 0)
+        self.assertTrue(release_second.is_set())
+        self.assertEqual(events[:3], ['tests', 'replay', 'tests'])
+        self.assertEqual(live.completed, 1)
+        self.assertEqual(len(list(queue.directory.glob('claims/*/*/result.json'))), 4)
+
+    def test_live_budget_exhaustion_starts_ai_while_peer_keeps_claiming(self):
+        self.cases(4)
+        self.config['queue']['live_diagnosis'] = 'node-a'
+        self.config['replay'].update(enabled=True, max_cases=1)
+        queue = self.queue()
+        peer = regression.SharedQueue(queue.directory)
+        owner = dict(session='remote', hostname='node-b')
+        profile = dict(backend='verilator', threads=1, source_manifest='fixture', source_manifest_sha256='a')
+        live = debug.LiveDiagnosis(queue, profile, 1)
+        started, resume = threading.Event(), threading.Event()
+        analyses = []
+
+        def analyze(group, label):
+            analyses.append((label, group['replay']))
+            started.set()
+            resume.wait(5)
+            return {}
+
+        def fail():
+            entry = peer.claim(owner)
+            peer.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
+                                           attempts=[], elapsed_seconds=1))
+            return entry
+
+        with contextlib.ExitStack() as stack, patch.object(regression, 'case_analyzer', return_value=analyze), \
+                patch.object(debug, 'capture') as capture, patch.object(live, 'publish'):
+            live.start(stack, regression.DiskBudget(self.root, 0))
+            first = fail()
+            live.remaining = 0
+            # A reservation is not exhausted capacity until the outstanding replay finishes.
+            token = object()
+            live.replaying[token] = None
+            live.discover()
+            live.dispatch([])
+            self.assertIn(first['id'], live.waiting)
+            self.assertFalse(live.analyzing)
+            live.replaying.pop(token)
+            live.poll([], force=True)
+            self.assertTrue(started.wait(3))
+            try:
+                live.submitted = live.limits['max_cases']
+                second = fail()
+                live.poll([], force=True)
+                self.assertEqual(len(live.analyzing), 2)
+                self.assertTrue(peer.pending_hint())
+                self.assertFalse(peer.stopped())
+                self.assertIn('node-a', regression.load(queue.directory / 'diagnosis-progress.json')['message'])
+            finally:
+                resume.set()
+            live.drain()
+            self.assertEqual([label for label, _ in analyses], [first['path'], second['path']])
+            self.assertIn('total waveform budget', analyses[0][1]['error'])
+            self.assertIn('case/time budget', analyses[1][1]['error'])
+            for _, evidence in analyses:
+                self.assertEqual(evidence['status'], 'unavailable')
+                self.assertIsNone(evidence['waveform'])
+                self.assertEqual(evidence['source_manifest'], 'fixture')
+            self.assertEqual(live.completed, 2)
+            capture.assert_not_called()
+
+    def test_diagnosis_worker_keeps_listening_after_local_test_resource_timeout(self):
+        self.cases(1)
+        self.config['queue']['live_diagnosis'] = 'node-a'
+        self.config['replay'].update(enabled=True, max_case_disk_mib=1)
+        queue = self.queue()
+        peer = regression.SharedQueue(queue.directory)
+        profile = dict(backend='verilator', threads=1, source_manifest='fixture', source_manifest_sha256='a')
+        live = debug.LiveDiagnosis(queue, profile, 1)
+        heartbeat = queue.directory / 'sessions/remote/testing'
+        heartbeat.parent.mkdir()
+        heartbeat.touch()
+        owner = dict(session='remote', hostname='node-b')
+        original = live.drain
+        analyses = []
+
+        def drain():
+            self.assertTrue(peer.pending_hint())
+            entry = peer.claim(owner)
+            peer.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
+                                           attempts=[], elapsed_seconds=1))
+            heartbeat.unlink()
+            original()
+
+        def analyze(group, label):
+            analyses.append(group['replay'])
+            return {}
+
+        with patch.object(regression, 'admit', side_effect=RuntimeError('host busy')), \
+                patch.object(regression, 'case_analyzer', return_value=analyze), \
+                patch.object(live, 'drain', side_effect=drain), patch.object(live, 'publish') as publish:
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, ci=True, live=live), 0)
+            self.assertEqual(queue.status()['failed'], 1)
+            self.assertEqual(len(analyses), 1)
+            self.assertIn('resources unavailable', analyses[0]['error'])
+            self.assertIsNone(analyses[0]['waveform'])
+            publish.assert_called_once()
+            self.assertFalse(regression.STOP.is_set())
+
+    def test_live_worker_does_not_mask_unclaimed_cases_after_timeout(self):
+        self.cases(1)
+        self.config['queue']['live_diagnosis'] = 'node-a'
+        queue = self.queue()
+        live = debug.LiveDiagnosis(queue, dict(backend='verilator', threads=1), 1)
+        with patch.object(regression, 'admit', side_effect=RuntimeError('host busy')):
+            with self.assertRaisesRegex(RuntimeError, 'admission timed out'):
+                regression.run_queue(queue, queue.config, 0, ci=True, live=live)
+        self.assertEqual(queue.status()['pending'], 1)
+
+    def test_live_diagnosis_deduplicates_notifications_and_does_not_stop_on_ai_error(self):
+        self.cases(3)
+        self.config['queue']['live_diagnosis'] = 'node-a'
+        queue = self.queue()
+        owner = dict(session='remote', hostname='peer')
+        for i in range(3):
+            entry = queue.claim(owner)
+            queue.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
+                                           elapsed_seconds=1, attempts=[]))
+        profile = dict(backend='verilator', threads=1, source_manifest='fixture', source_manifest_sha256='a')
+        live = debug.LiveDiagnosis(queue, profile, 1)
+        observed = []
+
+        def analyze(group, label):
+            observed.append((label, group['replay']['status']))
+            if len(observed) == 1:
+                raise RuntimeError('mock exception')
+            return dict(error='mock failure')
+
+        with contextlib.ExitStack() as stack, patch.object(regression, 'case_analyzer', return_value=analyze), \
+                patch.object(debug, 'capture') as capture, patch.object(live, 'publish') as publish:
+            live.start(stack, regression.DiskBudget(self.root, 0))
+            live.discover()
+            live.discover()
+            live.drain()
+            self.assertEqual(len(observed), 3)
+            self.assertEqual(len(set(observed)), 3)
+            self.assertEqual({status for _, status in observed}, {'logs_only'})
+            self.assertEqual(publish.call_count, 2)
+            capture.assert_not_called()
+            self.assertFalse(regression.STOP.is_set())
 
     def test_targeted_reference_is_explicit_and_frozen(self):
         self.cases(1)

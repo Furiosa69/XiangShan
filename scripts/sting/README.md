@@ -81,6 +81,7 @@ python3 scripts/sting/regression.py queue-status --queue batch01
     "corpus": "/srv/sting/corpus",
     "results": "/srv/sting/results",
     "scratch": "/tmp/sting-ci",
+    "gsim_reservation_gib": 2,
     "compiler_jobs": 8
   },
   "ai": {
@@ -89,6 +90,8 @@ python3 scripts/sting/regression.py queue-status --queue batch01
   }
 }
 ```
+
+编译节点的 `ci.gsim_reservation_gib` 设置共享队列中 GSIM 原测和自检每例的内存预留量，默认为 2 GiB，可填 1 至 16 的整数。设为 16 可恢复原预留量。每例运行时内存保护、Verilator 和波形重放仍按 16 GiB 配置。
 
 编译和诊断节点使用相同的 AI 配置。各模型共用网关、密钥、提示词、调试规则和报告格式。CI 优先使用所选模型名。旧脚本中的 `codex` 和 `deepseek` 仍分别读取 `ai.model` 和 `ai.deepseek_model`，后者默认为 `deepseek-flash`。
 
@@ -159,6 +162,12 @@ python3 scripts/sting/debug.py ci prefill --repository OWNER/XiangShan \
 
 ### 查看结果
 
+**STING Build Test and Debug** 和 `nightly` 在测试期间逐例诊断。各主机完成原测和必要的 No-Diff 自检后，将非 PASS 用例自动交给 `diagnosis_host`。诊断节点优先把释放的资源用于重放，其他节点继续领取测试。每例重放结束后立即进入 AI 队列。关闭 `trace` 或用完重放额度时，直接使用日志和可用源码分析。`slots`、`replay_slots` 和 `ai_slots` 分别控制三类并发。原测和重放共用物理核、内存与磁盘预算。
+
+诊断节点领取原测等待超时后，仍接收其他节点的失败用例。重放资源不足且等待超时，或测试结束时仍无法启动重放，先根据日志和源码分析，汇总时再尝试补采波形。
+
+用 `progress --ci` 同时查看测试、重放、AI 排队和报告发布进度。最后的 `diagnose` 任务核验并复用检查点，补齐遗漏用例，再处理隔离编译和修复复测。
+
 日志中出现明确的 DiffTest 差异时，测试节点在原仿真槽位立即执行一次 `--no-diff` 自检，沿用相同的 ELF、seed 和执行限制。自检结束后该槽位才领取下一例。诊断阶段复用自检结果，波形重放仍使用原测 EMU。用 `progress --ci` 查看仅 Diff 失败数、自检失败数和停止阈值，在 `ci.log` 中搜索 `[No-Diff]` 查看每例自检进度。
 在结果目录的 `README.md` 查看两次结果，在 `failures/<用例名>/analysis.md` 查看复测日志位置。自检通过不能排除 RTL 问题。
 
@@ -217,6 +226,8 @@ python3 scripts/sting/debug.py run --diagnose-only --run-dir "$RUN_DIR" --reuse-
 
 分析过程中，`<结果根目录>/ai-state/*.turns.json` 保存已完成的交互。续跑会重新读取证据，从首个请求内容发生变化或尚未完成的轮次继续。查看 `request_trace` 中的 `resumed_turns` 可确认复用轮数。报告生成后自动清理对应的交互检查点。
 
+单次 AI 诊断自动复用最近 64 组波形提取结果，每次查询仍校验原始波形的 SHA-256。原生 FST 读取器在节点的 `/tmp` 中为每例临时保存最多 256 MiB 的信号目录，诊断结束自动释放。目录超限或无法创建时继续直接读取波形。
+
 重放生成波形后，使用 GTKWave 确认信号全名，再从 FST 或 VCD 文件中提取指定时间范围内的信号变化。
 `--start` 和 `--end` 使用波形文件的原始时间刻度，可重复指定 `--signal`。
 
@@ -236,7 +247,7 @@ Run the linked examples from the XiangShan repository root.
 
 1. [Configure and build](#配置与编译). Set `dut.commit`, `paths`, and `ai.command` in [config.json](config.json). For automatic diagnosis, set `SUB2API_API_KEY`. Use `STING_DEBUG_SKILL` to override the default skill path. For Verilator, build with `GSIM=0 EMU_THREADS=8` and run with `--backend verilator`.
 2. [Run cases](#debugpy-使用方法). Use `run` to select cases by size or random seed. Set `--slots` and `--replay-slots` independently for simulations and waveform replays. Omit either option or set it to `0` for automatic scheduling. Set `--ai-slots` (CI input `ai_slots`) to a positive number of concurrent diagnoses, default `2` or `1` for serial execution. Use `targeted` with a matching source checkout and EMU to run one ELF. Select `--diff REF` for differential testing or `--no-diff` for self-checks.
-3. [Run CI](#github-actions) with a per-runner `~/.config/sting/config.json` and a private key file on the diagnosis host. Set `servers` to comma-separated host labels. The build host defaults to the first server and the diagnosis host defaults to the build host. Check `[cache]` in `ci.log` for independent EMU and NEMU hits. Retain referenced builds under `ci.results/.sting-cache/` for replay.
+3. [Run CI](#github-actions) with a per-runner `~/.config/sting/config.json` and a private key file on the diagnosis host. Set `servers` to comma-separated host labels. The build host defaults to the first server and the diagnosis host defaults to the build host. Shared-queue CI starts replays and AI analysis during testing. Set `ci.gsim_reservation_gib` on the build host to reserve 1–16 GiB per GSIM test (default 2). Check `[cache]` in `ci.log` for independent EMU and NEMU hits. Retain referenced builds under `ci.results/.sting-cache/` for replay.
 4. [Share a queue](#regressionpy-使用方法). Run `start` on each host with the same configuration, corpus, shared results directory, and queue name. Set `--total` for the queue and `--num` per host. Check progress with `queue-status`.
 5. [Inspect results](#查看结果). Find CI runs under `ci.results` and local `run` results under `paths.results`. Use `regression.py progress --ci` for global counts and follow `ci.log` for the combined output of each run or batch. Open the run's `README.md` for individual reports. Use `run --diagnose-only` to repeat diagnosis on the latest local run.
 6. [Inspect waveforms](#ai_adapterpy-使用方法). Find the full signal name in GTKWave, then use `waveform` to extract changes between two ticks in the FST or VCD file.

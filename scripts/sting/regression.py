@@ -343,9 +343,14 @@ def admit(config, active=(), requested=None):
         for offset in range(0, len(node_cores) - threads + 1, threads):
             cores = node_cores[offset:offset + threads]
             candidates.append(dict(cores[0], cpus=[core['cpu'] for core in cores], cores=cores))
-    node_counts = {}
+    # Tests and trace replays share physical cores but reserve different amounts of memory.
+    per_slot = settings['memory_gib_per_test']
+    node_counts, reserved = {}, {}
     for slot in active:
-        node_counts[slot['node']] = node_counts.get(slot['node'], 0) + 1
+        node = slot['node']
+        node_counts[node] = node_counts.get(node, 0) + 1
+        reserved[node] = reserved.get(node, 0) + slot.get('reservation_gib', per_slot)
+    active_memory = sum(reserved.values())
     ordered = []
     node_memory = {}
     memory_blocked = 0
@@ -360,10 +365,12 @@ def admit(config, active=(), requested=None):
         if node not in node_memory:
             node_memory[node] = numa_memory_available(node)
         node_budget = node_memory[node]
-        if node_budget is not None and min(available, node_budget['bytes']) < (
-                node_counts.get(node, 0) + 1) * settings['memory_gib_per_test'] * GIB:
+        required = reserved.get(node, 0) + per_slot
+        if node_budget is not None and min(available, node_budget['bytes']) < required * GIB:
             memory_blocked += 1
             continue
+        reserved[node] = required
+        candidate['reservation_gib'] = per_slot
         ordered.append(candidate)
         node_counts[node] = node_counts.get(node, 0) + 1
     candidates = ordered
@@ -372,8 +379,7 @@ def admit(config, active=(), requested=None):
     reserved_cpu = sum(max(0, 1 - busy.get(cpu, 0)) for slot in active
                        for cpu in slot.get('cpus', [slot['cpu']]))
     cpu_slots = max(0, math.floor((ceiling - used - reserved_cpu) / threads))
-    memory_slots = max(0, math.floor((available / GIB - settings['memory_reserve_gib']) /
-                                    settings['memory_gib_per_test']) - len(active))
+    memory_slots = max(0, math.floor((available / GIB - settings['memory_reserve_gib'] - active_memory) / per_slot))
     count = min(len(candidates), cpu_slots, memory_slots)
     if requested is not None:
         count = min(count, requested)
@@ -381,7 +387,8 @@ def admit(config, active=(), requested=None):
                     busy_logical_equivalents=used, cpu_ceiling=ceiling, memory_available_bytes=available,
                     cgroups=groups, load_average=os.getloadavg(), slots=candidates[:count],
                     memory_gib_per_test=settings['memory_gib_per_test'],
-                    reserved_active_slots=len(active), numa_policy=settings.get('numa_policy', 'spread'),
+                    reserved_active_gib=active_memory, reserved_active_slots=len(active),
+                    numa_policy=settings.get('numa_policy', 'spread'),
                     reserved_cpu_equivalents=reserved_cpu,
                     memory_measurement='sampled process-tree RSS; not a hard limit without delegated cgroup')
     snapshot.update(threads_per_emu=threads, idle_physical_cores=idle_physical_cores,
@@ -716,7 +723,7 @@ def runner_config(path):
     required = os.environ.get('STING_CI_CONFIG') or os.environ.get('STING_CI')
     overrides = load(local) if required or local.exists() else {}
     fields = {
-        'ci': {'corpus', 'results', 'scratch', 'compiler_jobs', 'dramsim3_ini'},
+        'ci': {'corpus', 'results', 'scratch', 'compiler_jobs', 'dramsim3_ini', 'gsim_reservation_gib'},
         'paths': {'emu', 'nemu'},
         'ai': {'base_url', 'model', 'deepseek_model'},
         'dut': {'commit', 'config'},
@@ -918,6 +925,10 @@ def validate(config):
     for key in ['memory_gib_per_test', 'sample_seconds', 'admission_timeout_seconds']:
         if settings[key] <= 0:
             raise ValueError(f'resources.{key} must be positive')
+    if 'test_reservation_gib' in settings:
+        reservation = settings['test_reservation_gib']
+        if type(reservation) is not int or not 1 <= reservation <= settings['memory_gib_per_test']:
+            raise ValueError('test_reservation_gib must be a positive integer within the per-test memory limit')
     if not 0 <= settings['idle_core_max_utilization'] <= 1:
         raise ValueError('invalid idle-core utilization threshold')
     for key in ['timeout_seconds', 'max_log_mib', 'max_decoded_mib', 'memory_bytes', 'max_instr']:
@@ -2135,6 +2146,16 @@ def model_failure(item):
     return (item.get('evidence_bundle') or {}).get('status') in ('request_failed', 'invalid_ai_output')
 
 
+def case_group(record, source, replay, check):
+    execution = diagnosis_context(record)
+    if check is not None:
+        execution['no_diff'] = check
+    return dict(fingerprint=(record.get('fingerprint') or 'case') + '-' + record['id'],
+                category=classify(record['status'], record.get('evidence', '')),
+                members=[record['id']], representative=str(source),
+                evidence=record.get('evidence', ''), execution=execution, replay=replay, scope='case')
+
+
 def diagnose(directory, ai_config=None, source_references=(), allow_incomplete=False, replay_config=None,
              reuse_replay=False, replay_slots=0, ai_slots=DEFAULT_AI_SLOTS):
     directory = state_directory(directory)
@@ -2172,15 +2193,8 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
     replay_evidence = (debug.collect_saved(directory, config) if reuse_replay
                        else debug.collect(directory, config, replay_slots=replay_slots))
     if checks or debug.replay_settings(config)['enabled'] or config.get('simulation', {}).get('build_profile'):
-        groups = [dict(fingerprint=(record.get('fingerprint') or 'case') + '-' + record['id'],
-                       category=classify(record['status'], record.get('evidence', '')),
-                       members=[record['id']], representative=str(source),
-                       evidence=record.get('evidence', ''), execution=diagnosis_context(record),
-                       replay=replay_evidence.get(record['id']), scope='case')
+        groups = [case_group(record, source, replay_evidence.get(record['id']), checks.get(record['id']))
                   for record, source in debug.failure_records(directory)]
-        for group in groups:
-            if group['members'][0] in checks:
-                group['execution']['no_diff'] = checks[group['members'][0]]
     result = []
 
     def analyze(on_result):
@@ -2249,19 +2263,18 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
     return int(failed or (review_pending and not managed))
 
 
-def analyze_groups(directory, config, groups, source_references, ai_slots, on_result=None):
-    """Run independent adapters with a single progress writer and stable report ordering."""
-    if not groups:
-        return []
+def finalizing_live(config):
+    return bool(config.get('queue', {}).get('live_diagnosis') and os.environ.get('STING_CI')
+                and os.environ.get('GITHUB_JOB') == 'diagnose')
+
+
+def case_analyzer(directory, config, source_references, *, live=False):
+    """Use the same adapter and identity checks for streaming and final diagnosis."""
     import debug
     ai = config['ai']
     checkpoint_root = directory / 'diagnosis-checkpoints'
     checkpoint_root.mkdir(exist_ok=True)
     skill_identity = ai_adapter.load_debug_skill()['sha256'] if ai['enabled'] else None
-
-    def new_item(group):
-        return dict(fingerprint=group['fingerprint'], status='pending_human_review',
-                    scope=group.get('scope', 'group'), members=group['members'])
 
     def analyze(group, label):
         group_identity = hashlib.sha256(canonical(dict(group=group, ai=ai_adapter.runtime_settings(ai),
@@ -2272,8 +2285,9 @@ def analyze_groups(directory, config, groups, source_references, ai_slots, on_re
             saved = load(checkpoint_path)
             saved_item = saved.get('item', {})
             if (saved.get('group_identity') == group_identity and saved_item.get('fingerprint') == group['fingerprint']
-                    and saved_item.get('members') == group['members'] and saved_item.get('diagnosis') and
-                    'error' not in saved_item):
+                    and saved_item.get('members') == group['members'] and (
+                        (saved_item.get('diagnosis') and 'error' not in saved_item) or
+                        (saved.get('live') and finalizing_live(config) and model_failure(saved_item)))):
                 print(f'[AI 续诊] {label}：复用已完成的诊断。', flush=True)
                 return saved_item
         item = new_item(group)
@@ -2367,12 +2381,26 @@ def analyze_groups(directory, config, groups, source_references, ai_slots, on_re
                     kill_group(process)
                     process.wait()
         item['analysis_elapsed_seconds'] = round(time.monotonic() - analysis_started, 3)
-        if item.get('diagnosis') and 'error' not in item:
-            write_json(checkpoint_path, dict(group_identity=group_identity, item=item, saved_at=time.time()))
+        if (item.get('diagnosis') and 'error' not in item) or (live and model_failure(item)):
+            write_json(checkpoint_path, dict(group_identity=group_identity, item=item, saved_at=time.time(), live=live))
         print(f'[AI 结果] {label}：' + ('失败，详见报告。' if 'error' in item else
               '建议已生成，根因结论仍需核验。'), flush=True)
         return item
 
+    return analyze
+
+
+def new_item(group):
+    return dict(fingerprint=group['fingerprint'], status='pending_human_review',
+                scope=group.get('scope', 'group'), members=group['members'])
+
+
+def analyze_groups(directory, config, groups, source_references, ai_slots, on_result=None):
+    """Run independent adapters with a single progress writer and stable report ordering."""
+    if not groups:
+        return []
+    ai = config['ai']
+    analyze = case_analyzer(directory, config, source_references)
     # Keep at most ai_slots futures in flight, including on large static regressions.
     workers = min(ai_slots, len(groups)) if ai['enabled'] else 1
     result = [None] * len(groups)
@@ -2839,6 +2867,14 @@ class SharedQueue:
             raise RuntimeError('claim already has a terminal result')
         record = archive_failure_logs(self.config, record, destination)
         atomic_json(destination / 'result.json', dict(record, hostname=owner['hostname'], session=owner['session']))
+        if self.config.get('queue', {}).get('live_diagnosis') and record['status'] not in ('pass', 'interrupted'):
+            # A notification is only a hint. The controller reads the atomic result from its manifest path.
+            try:
+                inbox = self.directory / 'diagnosis-ready'
+                inbox.mkdir(exist_ok=True)
+                (inbox / entry['id']).touch(exist_ok=True)
+            except OSError as error:
+                print(f'[诊断] 通知失败，将在汇总时补查 {entry["path"]} {error}', flush=True)
         if self.failure_limit and self_check_status(record, record.get('no_diff')) == 'failed':
             failures = self.directory / 'failure-count'
             failures.mkdir(exist_ok=True)
@@ -2848,7 +2884,7 @@ class SharedQueue:
                 atomic_json(self.directory / 'stop-after-failures.json', dict(
                     reason='failure_limit', limit=self.failure_limit, failed=count, time=time.time()))
                 print(f'全局自检失败已达停止阈值 {self.failure_limit}；停止领取新用例，'
-                      '等待在途测试结束后自动重放和 AI 诊断。', flush=True)
+                      '等待在途测试和诊断完成。', flush=True)
 
     def stopped(self):
         return bool(self.failure_limit) and (self.directory / 'stop-after-failures.json').is_file()
@@ -2914,7 +2950,7 @@ def queue_preflight(config):
     local_scratch(config['paths']['scratch'], config['resources']['minimum_disk_free_gib'])
 
 
-def run_queue(queue, config, number, slots=0, *, ci=False):
+def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
     import debug
     hostname = name(socket.gethostname())
     session = uuid.uuid4().hex
@@ -2931,13 +2967,25 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
     per_case = max(case_disk_bytes(config, entry) for entry in queue.entries)
     scratch = Path(config['paths']['scratch']) / output_directory(queue.directory).name / hostname / session
     peak_active = 0
+    # The lighter reservation is for dispatch only. Preserve RSS and cgroup limits at execution.
+    resources = config['resources']
+    test_gib = resources.get('test_reservation_gib', resources['memory_gib_per_test'])
+    admission = dict(config, resources=dict(resources, memory_gib_per_test=test_gib))
     case_count = min(number or len(queue.entries), len(queue.entries))
     workers = worker_count(case_count, slots)
     checks = dict(diff_only=0, self_check_failed=0, stop_after_failures=queue.failure_limit)
     session_record = dict(owner, requested=number, slots=slots, started_at=time.time())
     atomic_json(output / 'started.json', session_record)
     print(f'host={hostname} queue={queue.directory} num={number or "ALL"} concurrency={slots or "auto"}', flush=True)
-    with HostLock(config['paths']['scratch']):
+    with HostLock(config['paths']['scratch']), contextlib.ExitStack() as stack:
+        if live is not None:
+            try:
+                live.start(stack, disk)
+            except (OSError, ValueError, RuntimeError) as error:
+                print(f'[诊断] 并行诊断不可用，汇总时补查。{error}', flush=True)
+                live = None
+        heartbeat = output / 'testing'
+        next_heartbeat = 0
         scratch.mkdir(parents=True)
         try:
             artifact_files = simulation_files(config)
@@ -2947,6 +2995,8 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
                 if digest(scratch / local_name) != queue.artifacts[key]['sha256']:
                     raise RuntimeError('artifact changed during local staging')
             active = {}
+            notify_live = False
+            test_timeout = False
             stalled = time.monotonic()
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 while active or (not exhausted and claimed < case_count and not STOP.is_set()):
@@ -2960,12 +3010,23 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
                     if can_claim and not queue.pending_hint():
                         exhausted = True
                         can_claim = False
+                    if ci and config.get('queue', {}).get('live_diagnosis') and time.monotonic() >= next_heartbeat:
+                        with contextlib.suppress(OSError):
+                            heartbeat.touch()
+                        next_heartbeat = time.monotonic() + 15
+                    occupied = [slot for _, slot in active.values()]
+                    if live is not None:
+                        occupied += live.poll(occupied, force=notify_live)
+                        # Only the diagnosis host yields new claims. Let its
+                        # current tests finish, and never wait for AI requests.
+                        if active and live.prioritize_replay():
+                            can_claim = False
                     if can_claim:
                         try:
                             room = min(workers - len(active), case_count - claimed, disk.capacity(per_case))
                             if room < 1:
                                 raise RuntimeError('disk guard: no unreserved space for another case')
-                            snapshot = admit(config, active=[slot for _, slot in active.values()], requested=room)
+                            snapshot = admit(admission, active=occupied, requested=room)
                             write_snapshot(output / 'resources.json', snapshot)
                             for slot in snapshot['slots'][:room]:
                                 if STOP.is_set():
@@ -2988,9 +3049,17 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
                                 stalled = time.monotonic()
                         except RuntimeError as error:
                             atomic_json(output / 'admission.json', dict(error=str(error), time=time.time()))
-                        if not active and time.monotonic() - stalled > config['resources']['admission_timeout_seconds']:
-                            raise RuntimeError('resource admission timed out; unclaimed cases remain pending')
+                        if occupied:
+                            stalled = time.monotonic()
+                        elif time.monotonic() - stalled > config['resources']['admission_timeout_seconds']:
+                            if live is None:
+                                raise RuntimeError('resource admission timed out; unclaimed cases remain pending')
+                            # The only AI-capable worker must outlive its local test slots.
+                            exhausted = test_timeout = True
+                            print('[实时诊断] 本机原测资源等待超时，停止领取原测，继续处理其他节点的失败用例。',
+                                  flush=True)
                     done, _ = wait(active, timeout=0.25, return_when=FIRST_COMPLETED) if active else (set(), set())
+                    notify_live = bool(done and live is not None and live.prioritize_replay())
                     for future in done:
                         entry, slot = active.pop(future)
                         disk.release(per_case)
@@ -3001,6 +3070,7 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
                                           evidence=str(error), attempts=[], elapsed_seconds=0)
                         debug.capture_reproduction(queue.directory, scratch, config, queue.artifacts, record)
                         queue.finish(entry, owner, record)
+                        notify_live |= record['status'] not in ('pass', 'interrupted')
                         completed += 1
                         failed += record['status'] != 'pass'
                         infrastructure_errors += case_execution_error(record)
@@ -3014,8 +3084,14 @@ def run_queue(queue, config, number, slots=0, *, ci=False):
                     if not active and can_claim and not exhausted:
                         time.sleep(0.25)
         finally:
+            with contextlib.suppress(OSError):
+                heartbeat.unlink(missing_ok=True)
             for _, local_name in artifact_files:
                 (scratch / local_name).unlink(missing_ok=True)
+        if live is not None:
+            live.drain()
+            if test_timeout and not STOP.is_set() and queue.pending_hint():
+                raise RuntimeError('resource admission timed out; unclaimed cases remain pending')
     atomic_json(output / 'complete.json', dict(session_record, claimed=claimed, completed=completed, failed=failed,
                                              infrastructure_errors=infrastructure_errors, peak_active=peak_active,
                                              finished_at=time.time(), interrupted=STOP.is_set()))
@@ -3268,6 +3344,7 @@ def ci_progress(directory):
 
 
 DIAGNOSIS_PHASES = {
+    'pipeline': '测试与诊断',
     'preparing_evidence': '准备诊断证据',
     'no_diff': '关闭差分复测',
     'waveform_replay': '波形重放',

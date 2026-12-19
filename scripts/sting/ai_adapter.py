@@ -1,6 +1,7 @@
 """STING read-only diagnosis, waveform extraction and evidence checks."""
 import argparse
-from contextlib import contextmanager
+from collections import OrderedDict
+from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from decimal import Decimal
 import fcntl
@@ -15,7 +16,9 @@ import re
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
+import tempfile
 import sys
 import time
 import urllib.error
@@ -66,6 +69,7 @@ FST_READER = r"""#include "fstapi.h"
 #include <map>
 #include <signal.h>
 #include <string>
+#include <string_view>
 #include <sys/resource.h>
 #include <sys/prctl.h>
 #include <tuple>
@@ -145,68 +149,189 @@ int main(int argc, char **argv) {
               static_cast<unsigned long long>(fstReaderGetStartTime(reader)),
               static_cast<unsigned long long>(fstReaderGetEndTime(reader)));
   std::printf("$comment STING_VAR_COUNT=%llu $end\n", static_cast<unsigned long long>(fstReaderGetVarCount(reader)));
-  std::vector<std::string> scopes;
   unsigned declarations = 0;
   unsigned selected = 0;
   unsigned matching = 0;
   std::vector<unsigned> pattern_counts(argc - 6, 0);
   std::vector<unsigned> pattern_samples(argc - 6, 0);
   const unsigned sample_limit = std::max(1U, 64U / std::max(1, argc - 6));
-  while (auto *item = fstReaderIterateHier(reader)) {
-    if (item->htyp == FST_HT_SCOPE) {
-      scopes.emplace_back(item->u.scope.name);
-      if (scopes.size() > 256) return 5;
-    } else if (item->htyp == FST_HT_UPSCOPE) {
-      if (scopes.empty()) return 5;
-      scopes.pop_back();
-    } else if (item->htyp == FST_HT_VAR) {
-      if (++declarations > 16000000) return 6;
-      std::string name;
-      for (const auto &scope : scopes) name += scope + ".";
-      name += item->u.var.name;
+  // Reject unrelated scopes once per group, keeping fnmatch as the final check.
+  std::vector<int> candidates;
+  std::vector<std::string_view> prefixes, literals, components;
+  for (int i = 6; i < argc; ++i) {
+    std::string_view pattern(argv[i]);
+    prefixes.push_back(pattern.substr(0, pattern.find_first_of("*?[\\")));
+    // Leading '*' is common. A literal run must occur in both exact and glob
+    // matches. Stop before character classes or escapes with special syntax.
+    pattern = pattern.substr(0, pattern.find_first_of("[\\"));
+    std::string_view longest;
+    while (!pattern.empty()) {
+      auto part = pattern.substr(0, pattern.find_first_of("*?"));
+      if (part.size() > longest.size()) longest = part;
+      if (part.size() == pattern.size()) break;
+      pattern.remove_prefix(part.size() + 1);
+    }
+    literals.push_back(longest);
+    // A name component cannot cross the dot between scope and leaf. It must
+    // appear verbatim somewhere in the block, even for a leading wildcard.
+    std::string_view component;
+    while (!longest.empty()) {
+      auto part = longest.substr(0, longest.find('.'));
+      if (part.size() > component.size()) component = part;
+      if (part.size() == longest.size()) break;
+      longest.remove_prefix(part.size() + 1);
+    }
+    components.push_back(component);
+  }
+  auto select_scope = [&](std::string_view scope, std::string_view block = {}) {
+    candidates.clear();
+    for (int i = 6; i < argc; ++i) {
+      auto prefix = prefixes[i - 6];
+      size_t n = std::min(scope.size(), prefix.size());
+      if (scope.substr(0, n) != prefix.substr(0, n)) continue;
+      auto component = components[i - 6];
+      if (!block.empty() && component.size() >= 4 && block.find(component) == block.npos) continue;
+      candidates.push_back(i);
+    }
+  };
+  auto select_var = [&](const std::string &name, unsigned width, fstHandle handle, unsigned type) {
+    std::string base = name;
+    auto bracket = name.rfind('[');
+    if (bracket != std::string::npos && name.back() == ']') {
+      auto range = name.substr(bracket + 1, name.size() - bracket - 2);
+      auto colon = range.find(':');
+      if (colon != std::string::npos && colon > 0 && colon + 1 < range.size() &&
+          range.find(':', colon + 1) == std::string::npos &&
+          range.find_first_not_of("0123456789:") == std::string::npos) {
+        base.resize(bracket);
+      }
+    }
+    bool accepted = argc == 6;
+    bool sample = argc == 6 && selected < 64;
+    std::vector<unsigned> matched_patterns;
+    for (int index : candidates) {
+      if (name.find(literals[index - 6]) == std::string::npos) continue;
+      if (name == argv[index] || fnmatch(argv[index], name.c_str(), 0) == 0 ||
+          fnmatch(argv[index], base.c_str(), 0) == 0) {
+        accepted = true;
+        matched_patterns.push_back(index - 6);
+        ++pattern_counts[index - 6];
+        sample = sample || pattern_samples[index - 6] < sample_limit;
+      }
+    }
+    if (!accepted) return;
+    if (name.size() > 512 || width > 65536 || width == 0) std::exit(7);
+    if (type == FST_VT_VCD_REAL || type == FST_VT_VCD_REALTIME ||
+        type == FST_VT_VCD_REAL_PARAMETER || type == FST_VT_SV_SHORTREAL) return;
+    ++matching;
+    if (inventory_only && (!sample || selected >= 64)) return;
+    if (++selected > 32U && !inventory_only) {
+      std::printf("$comment STING_SELECTION_OVERFLOW $end\n");
+      std::fflush(stdout);
+      fstReaderClose(reader);
+      std::exit(0);
+    }
+    std::printf("$var wire %u h%u %s $end\n", width, handle, name.c_str());
+    fstReaderSetFacProcessMask(reader, handle);
+    for (unsigned index : matched_patterns) ++pattern_samples[index];
+  };
+
+  // The parent owns an anonymous, per-diagnosis file. Store the common scope
+  // once per block, in declaration order (including aliases and real variables).
+  const char *fd = std::getenv("STING_FST_INDEX_FD");
+  FILE *index = fd ? fdopen(std::atoi(fd), "r+b") : nullptr;
+  constexpr size_t max_index = 256ULL << 20;
+  struct Var { uint32_t length, width, handle, type; };
+  struct Block { uint32_t length, scope; };
+  std::string block;
+  if (index) std::rewind(index);
+  if (index && std::fgetc(index) == 1) {
+    Block header;
+    while (true) {
+      if (std::fread(&header, sizeof(header), 1, index) != 1) return 11;
+      if (!header.length) break;
+      if (header.length > max_index || header.scope > header.length) return 11;
+      block.resize(header.length);
+      if (std::fread(block.data(), 1, block.size(), index) != block.size()) return 11;
+      std::string scope(block, 0, header.scope);
+      select_scope(scope, block);
+      if (argc > 6 && candidates.empty()) continue;
+      for (size_t pos = header.scope; pos < block.size();) {
+        Var var;
+        if (block.size() - pos < sizeof(var)) return 11;
+        std::memcpy(&var, block.data() + pos, sizeof(var));
+        pos += sizeof(var);
+        if (var.length > block.size() - pos) return 11;
+        select_var(scope + block.substr(pos, var.length), var.width, var.handle, var.type);
+        pos += var.length;
+      }
+    }
+  } else {
+    // Publish only after the full traversal. On overflow or a write error
+    // continue the query without caching, even if the local disk is full.
+    size_t written = 1;
+    if (index) {
+      std::rewind(index);
+      if (std::fputc(0, index) == EOF) index = nullptr;
+    }
+    std::vector<size_t> scopes;
+    std::string scope;
+    auto flush_block = [&]() {
+      if (!index || block.empty()) return;
+      Block header{uint32_t(block.size()), uint32_t(scope.size())};
+      written += sizeof(header) + block.size();
+      if (written + sizeof(Block) > max_index ||
+          std::fwrite(&header, sizeof(header), 1, index) != 1 ||
+          std::fwrite(block.data(), 1, block.size(), index) != block.size()) index = nullptr;
+      block.clear();
+    };
+    auto normalize = [](std::string name) {
       name.erase(std::remove_if(name.begin(), name.end(), [](unsigned char value) {
         return std::isspace(value);
       }), name.end());
-      std::string base = name;
-      auto bracket = name.rfind('[');
-      if (bracket != std::string::npos && name.back() == ']') {
-        auto range = name.substr(bracket + 1, name.size() - bracket - 2);
-        auto colon = range.find(':');
-        if (colon != std::string::npos && colon > 0 && colon + 1 < range.size() &&
-            range.find(':', colon + 1) == std::string::npos &&
-            range.find_first_not_of("0123456789:") == std::string::npos) {
-          base.resize(bracket);
+      return name;
+    };
+    bool new_scope = true;
+    while (auto *item = fstReaderIterateHier(reader)) {
+      if (item->htyp == FST_HT_SCOPE || item->htyp == FST_HT_UPSCOPE) {
+        flush_block();
+        new_scope = true;
+        if (item->htyp == FST_HT_SCOPE) {
+          scopes.push_back(scope.size());
+          if (scopes.size() > 256) return 5;
+          scope += normalize(item->u.scope.name) + ".";
+        } else {
+          if (scopes.empty()) return 5;
+          scope.resize(scopes.back());
+          scopes.pop_back();
         }
-      }
-      bool accepted = argc == 6;
-      bool sample = argc == 6 && selected < 64;
-      std::vector<unsigned> matched_patterns;
-      for (int index = 6; index < argc; ++index) {
-        if (name == argv[index] || fnmatch(argv[index], name.c_str(), 0) == 0 ||
-            fnmatch(argv[index], base.c_str(), 0) == 0) {
-          accepted = true;
-          matched_patterns.push_back(index - 6);
-          ++pattern_counts[index - 6];
-          sample = sample || pattern_samples[index - 6] < sample_limit;
+      } else if (item->htyp == FST_HT_VAR) {
+        if (++declarations > 16000000) return 6;
+        if (new_scope) select_scope(scope);
+        new_scope = false;
+        if (!index && argc > 6 && candidates.empty()) continue;
+        auto &v = item->u.var;
+        auto leaf = normalize(v.name);
+        if (index) {
+          if (block.empty()) block = scope;
+          Var var{uint32_t(leaf.size()), v.length, v.handle, uint32_t(v.typ)};
+          block.append(reinterpret_cast<const char *>(&var), sizeof(var));
+          block += leaf;
+          if (block.size() >= (1 << 20)) flush_block();
         }
+        if (argc == 6 || !candidates.empty()) select_var(scope + leaf, v.length, v.handle, v.typ);
       }
-      if (!accepted) continue;
-      if (name.size() > 512 || item->u.var.length > 65536 || item->u.var.length == 0) return 7;
-      if (item->u.var.typ == FST_VT_VCD_REAL || item->u.var.typ == FST_VT_VCD_REALTIME ||
-          item->u.var.typ == FST_VT_VCD_REAL_PARAMETER || item->u.var.typ == FST_VT_SV_SHORTREAL) continue;
-      ++matching;
-      if (inventory_only && (!sample || selected >= 64)) continue;
-      if (++selected > 32U && !inventory_only) {
-        std::printf("$comment STING_SELECTION_OVERFLOW $end\n");
-        std::fflush(stdout);
-        fstReaderClose(reader);
-        return 0;
-      }
-      std::printf("$var wire %u h%u %s $end\n", item->u.var.length, item->u.var.handle, name.c_str());
-      fstReaderSetFacProcessMask(reader, item->u.var.handle);
-      for (unsigned index : matched_patterns) ++pattern_samples[index];
+    }
+    flush_block();
+    Block end{};
+    if (index && declarations == fstReaderGetVarCount(reader) && scopes.empty() &&
+        std::fwrite(&end, sizeof(end), 1, index) == 1 && !std::fflush(index) && !std::ferror(index)) {
+      std::rewind(index);
+      std::fputc(1, index);
+      std::fflush(index);
     }
   }
+  if (index) std::fclose(index);
   if (inventory_only && matching > selected) {
     std::printf("$comment STING_INVENTORY_TRUNCATED $end\n");
   }
@@ -271,8 +396,81 @@ def native_reader():
             return None
 
 
+class WaveformCache:
+    """One verified waveform per diagnosis. Never persist results or share them between cases."""
+
+    def __init__(self):
+        self.identity = None
+        self.index = None
+        self.results = OrderedDict()
+
+    def close(self):
+        self.identity = None
+        self.results.clear()
+        if self.index is not None:
+            self.index.close()
+            self.index = None
+
+    @staticmethod
+    def fingerprint(path, wave):
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != wave['bytes'] or info.st_size > 1024 ** 3):
+            raise ValueError('waveform identity changed')
+        return (path.absolute(), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+                wave['sha256'])
+
+    @contextmanager
+    def verified(self, wave):
+        path = Path(wave['path'])
+        identity = self.fingerprint(path, wave)
+        # A same-size rewrite can preserve both timestamps on coarse filesystems.
+        # Always verify the bytes, even on result hits.
+        if digest(path) != wave['sha256'] or self.fingerprint(path, wave) != identity:
+            self.close()
+            raise ValueError('waveform identity changed')
+        if identity != self.identity:
+            self.close()
+            self.identity = identity
+            if path.suffix == '.fst':
+                try:
+                    self.index = tempfile.TemporaryFile(dir='/tmp')
+                except OSError:
+                    pass  # Native extraction also works without an index.
+        self.extracted = False
+        try:
+            yield path
+        finally:
+            try:
+                if (self.fingerprint(path, wave) != identity or
+                        (self.extracted and digest(path) != wave['sha256'])):
+                    raise ValueError('waveform identity changed')
+            except (OSError, ValueError):
+                self.close()
+                raise
+
+    def read(self, path, patterns, start=0, end=None, max_events=256, *, catalog=False, _scan_wdest=None):
+        # Cache the raw extraction. Clock sampling, lane selection and evidence IDs
+        # are derived separately on every call and may mutate the returned object.
+        key = json.dumps([patterns, start, end, max_events, catalog, _scan_wdest])
+        if isinstance(patterns, list) and key in self.results:
+            self.results.move_to_end(key)
+            return json.loads(self.results[key])
+        self.extracted = True
+        result = extract(path, patterns, start, end, max_events, catalog=catalog,
+                         _scan_wdest=_scan_wdest, _index=self.index)
+        if self.index is not None and os.pread(self.index.fileno(), 1, 0) != b'\x01':
+            self.index.close()
+            self.index = None
+        encoded = json.dumps(result)
+        if len(encoded) <= 65536 and 'error' not in result:
+            self.results[key] = encoded
+            if len(self.results) > 64:
+                self.results.popitem(last=False)
+        return result
+
+
 @contextmanager
-def waveform_lines(path, maximum_bytes, seconds, patterns=(), start=0, end=None, max_events=256):
+def waveform_lines(path, maximum_bytes, seconds, patterns=(), start=0, end=None, max_events=256, index=None):
     path = Path(path)
     process = None
     native = None
@@ -286,9 +484,14 @@ def waveform_lines(path, maximum_bytes, seconds, patterns=(), start=0, end=None,
                    [sys.executable, str(Path(__file__).with_name('debug.py')), 'replay', 'limit-exec',
                     '--max-file-bytes', str(64 * 1024 ** 2), '--parent-pid', str(os.getpid()),
                     '--', converter, '-f', str(path)])
-        process = subprocess.Popen(command, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, start_new_session=True,
-                                   env=dict(os.environ, TMPDIR='/tmp'))
+        env = dict(os.environ, TMPDIR='/tmp')
+        env.pop('STING_FST_INDEX_FD', None)
+        descriptors = ()
+        if native and index is not None:
+            descriptors = (index.fileno(),)
+            env['STING_FST_INDEX_FD'] = str(index.fileno())
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, pass_fds=descriptors,
+                                   stderr=subprocess.DEVNULL, start_new_session=True, env=env)
         stream = process.stdout
     elif path.suffix == '.vcd':
         stream = path.open('rb')
@@ -339,7 +542,7 @@ def waveform_lines(path, maximum_bytes, seconds, patterns=(), start=0, end=None,
 
 
 def extract(path, patterns, start=0, end=None, max_events=256, max_decoded_bytes=64 * 1024 ** 2,
-            timeout_seconds=15, max_file_bytes=1024 ** 3, catalog=False, *, _scan_wdest=None):
+            timeout_seconds=15, max_file_bytes=1024 ** 3, catalog=False, *, _scan_wdest=None, _index=None):
     path = Path(path)
     if path.is_symlink() or not path.is_file() or path.stat().st_size > max_file_bytes:
         raise ValueError('waveform missing, symlinked or exceeds input size limit')
@@ -377,7 +580,7 @@ def extract(path, patterns, start=0, end=None, max_events=256, max_decoded_bytes
     scanned = 0
     read_limit = 65536 if _scan_wdest is not None else max_events
     with waveform_lines(path, max_decoded_bytes, timeout_seconds, patterns, start, end,
-               0 if catalog else read_limit) as (source, reader):
+               0 if catalog else read_limit, _index) as (source, reader):
         for raw in source:
             text = raw.strip()
             if not text:
@@ -578,14 +781,14 @@ def bound_commit_view(result):
     return result
 
 
-def gsim_commit_view(path, request, *, scan_only=False):
+def gsim_commit_view(path, request, *, scan_only=False, read=extract):
     lane = request.get('lane', 0)
     if type(lane) is not int or not 0 <= lane < 32:
         raise ValueError('GSIM commit lane must be an integer from 0 to 31')
     destination = request.get('wdest')
     if destination is not None and (type(destination) is not int or not 0 <= destination < 32):
         raise ValueError('GSIM integer destination must be an integer from 0 to 31')
-    catalog = extract(path, ['gsim.*.endpoint.commit*.dpic.io.valid'], catalog=True)
+    catalog = read(path, ['gsim.*.endpoint.commit*.dpic.io.valid'], catalog=True)
     lanes = [item['name'][:-len('.valid')] for item in catalog['inventory']
              if re.search(r'\.endpoint\.commit(?:_\d+)?\.dpic\.io\.valid$', item['name'])]
     lanes.sort(key=lambda name: (re.sub(r'commit(?:_\d+)?\.dpic\.io$', '', name),
@@ -597,8 +800,8 @@ def gsim_commit_view(path, request, *, scan_only=False):
     end = request.get('end', trace.get('end'))
     candidates = None
     if destination is not None and 'lane' not in request:
-        destinations = extract(path, ['gsim.*.endpoint.commit*.dpic.io.wdest'], start, end,
-                               request.get('max_events', 256), _scan_wdest=destination if scan_only else None)
+        destinations = read(path, ['gsim.*.endpoint.commit*.dpic.io.wdest'], start, end,
+                            request.get('max_events', 256), _scan_wdest=destination if scan_only else None)
         observed = {event['signal'][:-len('.wdest')] for event in
                     destinations.get('events', []) + destinations.get('initial', [])
                     if re.fullmatch(r'[01]+', event.get('value', '')) and int(event['value'], 2) == destination}
@@ -626,7 +829,7 @@ def gsim_commit_view(path, request, *, scan_only=False):
     patterns = [commit + '.' + field for field in
                 ['valid', 'coreid', 'index', 'pc', 'instr', 'rfwen', 'fpwen', 'wdest', 'wpdest', 'robIdx']]
     patterns += [data + '.' + field for field in ['valid', 'coreid', 'index', 'data']]
-    result = extract(path, patterns, start, end, request.get('max_events', 256))
+    result = read(path, patterns, start, end, request.get('max_events', 256))
     result['view'] = dict(name='gsim-commit', lane=lane, available_lanes=len(lanes), commit=commit,
                         commit_data=data, inventory_truncated=catalog.get('inventory_truncated'),
                         candidate_lanes=candidates,
@@ -690,50 +893,51 @@ def timeline_view(result, clock, sample_on='rising'):
     return result
 
 
-def waveform_action(request, evidence, *, scan_only=False):
+def waveform_action(request, evidence, *, scan_only=False, cache=None):
     if not evidence or not evidence.get('waveform'):
         return dict(error='no identity-checked waveform is available for this case')
     if not isinstance(request.get('reason'), str) or not 1 <= len(request['reason'].strip()) <= 400:
         return dict(error='waveform action requires a bounded reason')
     try:
-        wave = evidence['waveform']
-        path = Path(wave['path'])
-        if (path.stat().st_size != wave['bytes'] or path.stat().st_size > 1024 ** 3 or
-                path.is_symlink() or digest(path) != wave['sha256']):
-            raise ValueError('waveform identity changed')
-        view = request.get('view')
-        if view is not None and view != 'timeline':
-            if view != 'gsim-commit' or (evidence.get('debug_simulation') or {}).get('backend') != 'gsim':
-                raise ValueError('gsim-commit view requires an identity-checked GSIM replay')
-            if request.get('catalog') or request.get('signals') or request.get('clock'):
-                raise ValueError('gsim-commit view selects actual endpoint signals; do not combine signals/catalog/clock')
-            return gsim_commit_view(path, request, scan_only=scan_only)
-        patterns = request.get('signals', [])
-        clock = request.get('clock')
-        if clock is not None:
-            if not isinstance(clock, str) or not clock or len(clock) > 256 or not isinstance(patterns, list):
-                raise ValueError('invalid clock signal')
-            patterns = list(dict.fromkeys(patterns + [clock]))
-        result = extract(path, patterns, request.get('start', 0), request.get('end'),
-                         request.get('max_events', 256), catalog=request.get('catalog', False))
-        if view == 'timeline':
-            if request.get('catalog'):
-                raise ValueError('timeline view requires numeric values, not catalog')
-            return timeline_view(result, clock, request.get('sample_on', 'rising'))
-        if clock:
-            previous = next((event['value'] for event in result['initial'] if event['signal'] == clock), None)
-            rising = []
-            for event in result['events']:
-                if event['signal'] == clock:
-                    if previous == '0' and event['value'] == '1':
-                        rising.append(event['tick'])
-                    previous = event['value']
-            result['clock'] = dict(signal=clock, observed_rising_ticks=rising,
-                                   found=clock in result['signals'],
-                                   mapping='relative observed edges only; absolute cycleCnt offset is not established')
-        return result
+        with (closing(WaveformCache()) if cache is None else nullcontext(cache)) as active:
+            with active.verified(evidence['waveform']) as path:
+                return waveform_view(path, request, evidence, scan_only, active.read)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
         return dict(error=str(error)[:500])
+
+
+def waveform_view(path, request, evidence, scan_only, read):
+    view = request.get('view')
+    if view is not None and view != 'timeline':
+        if view != 'gsim-commit' or (evidence.get('debug_simulation') or {}).get('backend') != 'gsim':
+            raise ValueError('gsim-commit view requires an identity-checked GSIM replay')
+        if request.get('catalog') or request.get('signals') or request.get('clock'):
+            raise ValueError('gsim-commit view selects actual endpoint signals; do not combine signals/catalog/clock')
+        return gsim_commit_view(path, request, scan_only=scan_only, read=read)
+    patterns = request.get('signals', [])
+    clock = request.get('clock')
+    if clock is not None:
+        if not isinstance(clock, str) or not clock or len(clock) > 256 or not isinstance(patterns, list):
+            raise ValueError('invalid clock signal')
+        patterns = list(dict.fromkeys(patterns + [clock]))
+    result = read(path, patterns, request.get('start', 0), request.get('end'),
+                  request.get('max_events', 256), catalog=request.get('catalog', False))
+    if view == 'timeline':
+        if request.get('catalog'):
+            raise ValueError('timeline view requires numeric values, not catalog')
+        return timeline_view(result, clock, request.get('sample_on', 'rising'))
+    if clock:
+        previous = next((event['value'] for event in result['initial'] if event['signal'] == clock), None)
+        rising = []
+        for event in result['events']:
+            if event['signal'] == clock:
+                if previous == '0' and event['value'] == '1':
+                    rising.append(event['tick'])
+                previous = event['value']
+        result['clock'] = dict(signal=clock, observed_rising_ticks=rising,
+                               found=clock in result['signals'],
+                               mapping='relative observed edges only; absolute cycleCnt offset is not established')
+    return result
 
 
 def waveform_arguments(parser):
@@ -2381,7 +2585,7 @@ def tool_action(action, state, payload):
         return log_action(action, payload)
     evidence = payload.get('replay')
     if action.get('action') == 'waveform':
-        return waveform_action(action, evidence)
+        return waveform_action(action, evidence, cache=state.get('wave_cache'))
     result = source_action(action, state)
     if not evidence or not evidence.get('source_manifest'):
         result['source_identity'] = 'unverified: no sealed debug-build source manifest; current-tree background only'
@@ -2605,10 +2809,10 @@ def diagnose(payload, settings, state_dir, references=()):
                     max_completion_tokens=settings.get('max_completion_tokens', 4096) if limited else None)
     key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     cache = Path(state_dir) / (key + '.json')
-    with locked(Path(state_dir) / (key + '.lock'), nonblocking=True):
+    with locked(Path(state_dir) / (key + '.lock'), nonblocking=True), closing(WaveformCache()) as wave_cache:
         if cache.exists():
             saved = json.loads(cache.read_text())
-            check_state = dict(read_bytes_left=16 * 1024 ** 2 if limited else float('inf'))
+            check_state = dict(wave_cache=wave_cache, read_bytes_left=16 * 1024 ** 2 if limited else float('inf'))
             checks = saved.get('source_checks', [])
             state = saved.get('evidence_assessment', {})
             if (mandatory_reads(saved.get('tool_evidence', []), source_required,
@@ -2868,7 +3072,7 @@ def diagnose(payload, settings, state_dir, references=()):
         final_turn = rounds + extra_rounds + (3 if review_required else 0)
         source_used = 0
         wave_used = 0
-        tool_state = dict(read_bytes_left=16 * 1024 ** 2 if limited else float('inf'))
+        tool_state = dict(wave_cache=wave_cache, read_bytes_left=16 * 1024 ** 2 if limited else float('inf'))
         source_checks = []
         tool_evidence = []
         accounting_total = dict(usage_known=True, charged_tokens=0, estimated_usd='0')
