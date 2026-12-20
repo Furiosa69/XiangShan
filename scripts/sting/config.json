@@ -86,7 +86,7 @@
     "results": "/srv/sting/results",
     "scratch": "/tmp/sting-ci",
     "nemu_repository": "OpenXiangShan/NEMU",
-    "nemu_ref": "master",
+    "nemu_ref": "b1853da96c6a7d3c25da3f93f09d56d054272537",
     "nemu_config": "riscv64-xs-ref_defconfig",
     "nemu_dependencies": {
       "OpenXiangShan/LibCheckpoint": "1d8905cc2803c242ef257569128c2e68bf4272aa",

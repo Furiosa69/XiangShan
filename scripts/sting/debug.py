@@ -3331,7 +3331,16 @@ def configure():
         ci_output(key, settings[key])
     if 'STING_DUT_REF' in os.environ:
         ci_output('dut_sha', resolve_ref(os.environ['GITHUB_REPOSITORY'], os.environ['STING_DUT_REF']))
-        ci_output('nemu_sha', resolve_ref(public['nemu_repository'], public['nemu_ref']))
+        nemu_ref = os.environ.get('STING_NEMU_REF', '').strip().lower() or 'pinned'
+        if nemu_ref == 'pinned':
+            nemu_sha = revision(public['nemu_ref'])
+        elif nemu_ref == 'master':
+            nemu_sha = resolve_ref(public['nemu_repository'], nemu_ref)
+        elif re.fullmatch('[0-9a-f]{40}', nemu_ref):
+            nemu_sha = nemu_ref
+        else:
+            raise ValueError('nemu_ref must be pinned, master, or a full 40-character commit SHA')
+        ci_output('nemu_sha', nemu_sha)
     ci_output('run_dir', identifier)
     ci_output('matrix', dict(include=[dict(server=server['name'], labels=server['labels'])
                                      for server in settings['servers']]))
@@ -3804,6 +3813,7 @@ def prepare_cached_build(settings, arguments, cache, root):
     seed = Path(os.environ.get('STING_SOURCE_SEED', '~/xs-env')).expanduser().resolve()
     repo = os.environ['GITHUB_REPOSITORY']
     dut = git_objects(cache, repo, dut_sha, [seed / 'XiangShan-CI', seed / 'XiangShan', ROOT])
+    print(f'[source] NEMU commit {nemu_sha}', flush=True)
     nemu = dict(schema=2, component='NEMU', repository=settings['nemu_repository'], commit=nemu_sha,
                 config=settings['nemu_config'], dependencies=nemu_pins(settings), toolchain=toolchain())
     emu = dict(schema=1, component='XiangShan', repo=repo, tree=dut_inputs(dut, dut_sha),

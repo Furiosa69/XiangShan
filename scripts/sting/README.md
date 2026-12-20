@@ -109,10 +109,11 @@ env -u SUB2API_API_KEY ./run.sh
 
 - `servers` 填写一个或多个在线 Runner 的短主机名，以逗号分隔，例如 `worker-a,worker-b`。留空时使用仓库变量 `STING_SERVERS`。
 - `build_host` 和 `diagnosis_host` 必须来自上述列表。编译默认使用第一台，诊断默认使用编译主机。单机只需填写 `servers`。
+- `nemu_ref` 默认填 `pinned`，使用 `scripts/sting/config.json` 中 `ci.nemu_ref` 固定的提交。填 `master` 跟踪上游，或填完整的 40 位提交号指定版本。每轮只解析一次，下载失败时不会自动切换版本。
 - 在 **Debug AI** 中选择 `gpt-6.3-astra`（默认）、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.1-sol`、`gpt-6-astra`、`gpt-5.6-sol` 或 `deepseek-flash`。`ai_slots` 控制诊断并发数。**STING Regression** 同样支持此选项，自动续批沿用首批选择。定时任务通过仓库变量 `STING_NIGHTLY_DEBUG_AI` 填写模型名。
 - 设置 `num=2`、`selection=smallest` 运行最小的两个用例。指定正数 `num` 时，非 PASS 数量不影响后续领取。
 - 设置 `num=0` 读取整个用例清单。仅此模式使用 `stop_after_failures`，默认全局累计 5 个差分失败且自检仍失败的用例后停止领取，已领取的用例继续完成原测和自检。自检通过、超时、未完成或执行环境异常均不计入阈值。设为 `0` 可关闭阈值。
-- **STING Regression** 的 `nightly` 复用上述流程。静态分片模式需在本地配置中补充 `paths.emu`、`paths.nemu` 和对应的 `dut.commit`。定向测试在诊断主机上执行，按需配置 `ci.dramsim3_ini`。
+- **STING Regression** 的 `nightly` 复用上述流程。定时任务可通过仓库变量 `STING_NIGHTLY_NEMU_REF` 指定版本，未设置时使用 `pinned`。静态分片模式需在本地配置中补充 `paths.emu`、`paths.nemu` 和对应的 `dut.commit`。定向测试在诊断主机上执行，按需配置 `ci.dramsim3_ini`。
 
 在诊断节点的仓库根目录执行以下命令，检查本机标签、密钥文件、调试规则及共享目录。此命令不发起模型请求。
 
@@ -134,7 +135,7 @@ STING_CI=1 STING_SERVERS="$(hostname -s)" STING_DEBUG_AI=deepseek-flash python3 
 
 手动构建和夜间任务默认使用 `ci.results/.sting-cache/`。编译节点优先从 `~/xs-env/{XiangShan-CI,XiangShan,NEMU}` 中读取匹配的 Git 提交及子模块，缺失时从 GitHub 获取。工作区未提交的改动不会进入缓存。
 
-在本轮 `ci.log` 中搜索 `[cache]`，查看 EMU、No-Diff EMU 和 NEMU 的 `HIT` 或 `MISS`。开启 `trace` 时，原测使用带波形支持的 EMU，自检使用同一提交、同一后端和线程数的无波形 EMU。缺少两版时并行编译，共用 `compiler_jobs`。可用内存扣除预留后不足 256 GiB 或只有一个编译任务时串行编译。关闭 `trace` 时两种模式共用无波形 EMU。修改用例数和并发数不影响编译缓存。
+在本轮 `ci.log` 中搜索 `[source] NEMU commit` 核对实际提交，搜索 `[cache]`，查看 EMU、No-Diff EMU 和 NEMU 的 `HIT` 或 `MISS`。开启 `trace` 时，原测使用带波形支持的 EMU，自检使用同一提交、同一后端和线程数的无波形 EMU。缺少两版时并行编译，共用 `compiler_jobs`。可用内存扣除预留后不足 256 GiB 或只有一个编译任务时串行编译。关闭 `trace` 时两种模式共用无波形 EMU。修改用例数和并发数不影响编译缓存。
 
 在 `.sting/ci/build-identity.json` 中查看请求的 DUT 提交 `requested_dut_commit` 和实际编译的提交 `dut_commit`。仅变更根目录 README、`.github/` 或 `scripts/sting/` 时两者可能不同。每轮创建独立队列和日志，源码与二进制链接到对应的缓存目录。保留历史任务所引用的缓存，避免修改其中的文件。
 

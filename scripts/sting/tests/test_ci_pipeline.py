@@ -1135,9 +1135,39 @@ class CIPipelineTests(unittest.TestCase):
         self.assertNotIn('pull_request:', workflow)
 
 
+    def test_nemu_pin_and_explicit_sha_configure_without_remote(self):
+        pin = regression.load(debug.DEPLOYMENT)['ci']['nemu_ref']
+        self.assertRegex(pin, r'^[0-9a-f]{40}$')
+        base = dict(STING_SERVERS='node-a', GITHUB_REPOSITORY='me/project', STING_DUT_REF='d' * 40)
+        for ref, expected in [(None, pin), ('', pin), ('pinned', pin), ('A' * 40, 'a' * 40)]:
+            env = dict(base) if ref is None else dict(base, STING_NEMU_REF=ref)
+            with self.subTest(ref=ref), patch.dict(os.environ, env, clear=True), \
+                    patch.object(debug, 'ci_output') as out, patch.object(debug, 'remote_git') as remote:
+                debug.configure()
+                self.assertEqual(dict(call.args for call in out.call_args_list)['nemu_sha'], expected)
+                remote.assert_not_called()
+        for ref in ('b1853da96c', '../master', '--help', 'a' * 39 + 'g', 'master\nother'):
+            with self.subTest(ref=ref), patch.dict(os.environ, dict(base, STING_NEMU_REF=ref), clear=True), \
+                    patch.object(debug, 'ci_output'), patch.object(debug, 'remote_git') as remote:
+                with self.assertRaisesRegex(ValueError, 'nemu_ref'):
+                    debug.configure()
+                remote.assert_not_called()
+
+    def test_nemu_workflow_inputs_and_nightly_forwarding(self):
+        workflows = debug.ROOT / '.github/workflows'
+        build = (workflows / 'sting-debug.yml').read_text()
+        regression_workflow = (workflows / 'sting-regression.yml').read_text()
+        for block in (*build.split('  workflow_call:', 1), regression_workflow):
+            field = block.split('      nemu_ref:\n', 1)[1].split('        type:', 1)[1]
+            self.assertTrue(field.startswith(' string\n        default: pinned\n'))
+        self.assertIn('STING_NEMU_REF: ${{ inputs.nemu_ref }}', build)
+        self.assertIn("nemu_ref: ${{ inputs.nemu_ref || vars.STING_NIGHTLY_NEMU_REF || 'pinned' }}",
+                      regression_workflow)
+
     def test_configure_pins_dispatch_commit_and_resolves_nemu_once(self):
         env = dict(GITHUB_REPOSITORY='me/project', GITHUB_REF='refs/heads/current', GITHUB_SHA='b' * 40,
-                   STING_DUT_REF='current', STING_SERVERS='node038', GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1')
+                   STING_DUT_REF='current', STING_NEMU_REF='master', STING_SERVERS='node038',
+                   GITHUB_RUN_ID='42', GITHUB_RUN_ATTEMPT='1')
         with patch.dict(os.environ, env, clear=True), patch.object(debug, 'ci_output') as out, \
                 patch.object(debug, 'git', return_value='c' * 40 + '\trefs/heads/master') as command:
             debug.configure()

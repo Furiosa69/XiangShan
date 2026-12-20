@@ -18,6 +18,10 @@ on:
         description: DUT branch or commit
         type: string
         default: kunminghu-v3
+      nemu_ref:
+        description: NEMU version (pinned, master, or full 40-character commit SHA)
+        type: string
+        default: pinned
       xs_config:
         description: Native Makefile CONFIG
         type: string
@@ -90,6 +94,9 @@ on:
       test_branch:
         type: string
         default: kunminghu-v3
+      nemu_ref:
+        type: string
+        default: pinned
       xs_config:
         type: string
         default: DefaultConfig
@@ -166,6 +173,7 @@ jobs:
       - id: config
         env:
           STING_DUT_REF: ${{ inputs.test_branch }}
+          STING_NEMU_REF: ${{ inputs.nemu_ref }}
         run: python3 scripts/sting/debug.py ci configure --ai-slots "$STING_AI_SLOTS"
 
   readiness:

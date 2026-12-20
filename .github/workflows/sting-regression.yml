@@ -68,6 +68,10 @@ on:
       elf_path:
         description: Targeted - Absolute path to the ELF on the runner
         type: string
+      nemu_ref:
+        description: Nightly - NEMU version (pinned, master, or full 40-character commit SHA)
+        type: string
+        default: pinned
       nemu_path:
         description: Targeted - Absolute path to the matching NEMU library (required unless no_diff is selected)
         type: string
@@ -117,6 +121,7 @@ jobs:
       diagnosis_host: ${{ inputs.diagnosis_host }}
       backend: ${{ inputs.backend != 'default' && inputs.backend || vars.STING_NIGHTLY_BACKEND || 'verilator' }}
       test_branch: kunminghu-v3
+      nemu_ref: ${{ inputs.nemu_ref || vars.STING_NIGHTLY_NEMU_REF || 'pinned' }}
       slots: ${{ inputs.slots || 0 }}
       replay_slots: ${{ inputs.replay_slots || 0 }}
       debug_ai: ${{ inputs.debug_ai || vars.STING_NIGHTLY_DEBUG_AI || 'gpt-6.3-astra' }}
