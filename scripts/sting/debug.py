@@ -1603,7 +1603,7 @@ def collect_local(directory, config, replay_slots=0):
                                                       waveform_bytes=consumed))
     print(f'[重放完成] 已采集 {sum(item.get("status") == "captured" for item in evidence.values())}'
           f'/{processed} 例波形，' + ('任务已中断，不启动新的 AI 请求。' if regression.STOP.is_set() else
-                                    '接下来进入 AI 分析。'), flush=True)
+                                    '接下来核对自检结果和诊断记录。'), flush=True)
     return evidence
 
 
@@ -2445,6 +2445,15 @@ def candidate_observations(bundle):
 
 
 def render_report(text, record, facts, assessment, available, logs_only, inspected, causal_complete, error):
+    if skip := facts.get('ai_skip_reason'):
+        reason = '仅 Diff 失败，疑似 STING' if skip == 'diff_only' else '没有有效的自检结论，待确认'
+        lines = [f'# {record["path"]}', '', f'{reason}。已跳过 AI 分析和修复。']
+        if check := facts.get('no_diff'):
+            lines.append(f'- 关闭差分复测 `--no-diff` 的结果为 `{check.get("status", "未知")}`。')
+            if check.get('log_path'):
+                lines.append(f'- 复测日志 `{check["log_path"]}`。')
+        lines.append(f'- 波形状态 `{facts["waveform_status"]}`，原测记录见 `evidence.json`。')
+        return '\n'.join(lines + reproduction_report(record, facts)) + '\n'
     text = ai_adapter.delivery_text(text)
     heading = '# ' + ai_adapter.SECTIONS[-1]
     body, notes = text.rsplit(heading, 1)
@@ -2641,6 +2650,8 @@ def write_readme(directory, entries, complete, snapshot, secret, *, live_total=N
         mode = entry['facts']['replay'].get('capture_mode', '未采集') if entry['facts']['replay'] else '未采集'
         check = entry['facts'].get('no_diff', {}).get('status', '未执行')
         ai = '分析失败' if entry['facts'].get('adapter_error') else '已生成' if entry['diagnosis_generated'] else '未获得'
+        if entry['facts'].get('ai_skip_reason'):
+            ai = '已跳过'
         repair = entry['facts'].get('repair', {}).get('status', 'not_run')
         lines.append(f'| [{label}](failures/{name}/analysis.md) | {entry["status"]} | {check} | {mode} | '
                      f'{entry["waveform_status"]} | {ai} | '
@@ -2671,6 +2682,8 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
     directory = regression.state_directory(directory)
     public = regression.output_directory(directory)
     members = {member: group['fingerprint'] for group in groups for member in group['members']}
+    skipped = {member: group['ai_skip_reason'] for group in groups if group.get('ai_skip_reason')
+               for member in group['members']}
     checks = regression.load(directory / 'no-diff.json') if (directory / 'no-diff.json').is_file() else {}
     scratch = config.get('paths', {}).get('scratch')
     storage = (regression.local_scratch(scratch, config.get('resources', {}).get('minimum_disk_free_gib', 1))
@@ -2744,6 +2757,7 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
                 available = True
             except (OSError, ValueError, RuntimeError) as error:
                 wave_error = str(error)
+        skip = skipped.get(record['id'])
         text = diagnosis.get('diagnosis')
         assessment = diagnosis.get('evidence_assessment', {})
         if not assessment:
@@ -2757,13 +2771,16 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         causal_complete = (not assessment.get('causal_review_required') or
                            assessment.get('causal_chain_complete') is True)
         bundle = diagnosis.get('evidence_bundle')
-        if not text:
+        if skip:
+            text = ''
+        elif not text:
             text = ai_adapter.unavailable_report(
                 case_phenomenon(record),
                 '恢复 AI 诊断后利用本例已保存的日志、匹配源码及波形继续调查；未执行修复或验证。',
                 candidate_observations(bundle) if bundle and available else '',
                 request_failed=(bundle or {}).get('status') == 'request_failed')
-        text = ai_adapter.delivery_text(text)
+        if not skip:
+            text = ai_adapter.delivery_text(text)
         facts = dict(run=public.name, record_path=str(record_path), execution=context(record),
                      category_hint=record.get('category'), classification_confirmed=record.get('classification_confirmed') is True,
                      ai_generated=bool(config['ai'].get('enabled') and diagnosis.get('diagnosis') and 'error' not in diagnosis),
@@ -2778,7 +2795,12 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         execution = config.get('execution', {})
         facts['shared_case'] = str((public / 'failures' / target.name).absolute())
         facts['diff_enabled'] = execution.get('diff', True)
-        if check := record.get('no_diff') or checks.get(record['id']):
+        if skip:
+            facts.update(analysis_scope='skipped', ai_skip_reason=skip)
+        check = record.get('no_diff')
+        if check is None:
+            check = checks.get(record['id'])
+        if isinstance(check, dict):
             facts['no_diff'] = check
         facts['limits'] = dict(ram_bytes=execution.get('memory_bytes', '未知'),
                                instructions=execution.get('instr_cap', execution.get('max_instr', '未知')),
@@ -2812,7 +2834,10 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
             write_report()
 
         # Long isolated builds must not hold up publication of other AI results.
-        if (analyze or preview is not None) and verify_fixes and '```sting-fix' in text and 'error' not in diagnosis:
+        if skip:
+            facts['repair'] = dict(status='not_run', files={}, reason='已按自检结果跳过 AI 分析和修复')
+            write_report()
+        elif (analyze or preview is not None) and verify_fixes and '```sting-fix' in text and 'error' not in diagnosis:
             facts['repair'] = dict(status='pending', files={}, reason='等待核对修复候选，核验通过后将隔离编译并复测原例')
             pending_repairs.append((target, verify, facts))
             write_report()
@@ -2824,13 +2849,14 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
                 '和明确后端/线程的有界复现；不能用其它用例的波形替代。\n', secret))
         artifacts_ready = facts['reproduction']['status'] != 'incomplete' and (logs_only or available)
         case_analysis = diagnosis.get('scope') == 'case' and config['ai'].get('enabled', False)
-        execution_complete = (artifacts_ready and case_analysis and 'error' not in diagnosis
-                              and bool(diagnosis.get('diagnosis')) and inspected)
+        analyzed = case_analysis and 'error' not in diagnosis and bool(diagnosis.get('diagnosis')) and inspected
+        execution_complete = artifacts_ready and (bool(skip) or analyzed)
         ci_delivery_complete = execution_complete or (
             artifacts_ready and case_analysis and regression.model_failure(diagnosis))
         return dict(id=record['id'], path=record['path'], status=record['status'],
                     directory=str(target), waveform_status=facts['waveform_status'],
-                    analysis_status='case_analysis' if diagnosis.get('scope') == 'case' else 'group_or_unavailable',
+                    analysis_status='skipped' if skip else (
+                        'case_analysis' if diagnosis.get('scope') == 'case' else 'group_or_unavailable'),
                     evidence_inspected=inspected,
                     causal_chain_complete=assessment.get('causal_chain_complete', False),
                     diagnosis_generated=bool(diagnosis.get('diagnosis')),
@@ -4116,7 +4142,7 @@ class LiveDiagnosis:
         self.saved = {}
         self.used_bytes = 0
         self.work = Path(tempfile.mkdtemp(prefix='sting-replay-', dir=disk.root))
-        self.analyze = regression.case_analyzer(self.state, self.config, (), live=True)
+        self.analyze = None
         self.writer = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=1))
         self.ai = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=self.ai_slots))
         self.replays = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=self.capacity))
@@ -4151,7 +4177,7 @@ class LiveDiagnosis:
 
     def submit_without_wave(self, record, path, reason):
         # Match the final collector's evidence so a completed diagnosis is reusable.
-        print(f'[实时诊断] {record["path"]} 无可用波形额度，先分析日志。', flush=True)
+        print(f'[实时诊断] {record["path"]} 无可用波形额度，保留日志。', flush=True)
         self.submit_ai(record, path, exhausted_replay(record, self.profile, reason))
 
     def prioritize_replay(self):
@@ -4160,7 +4186,13 @@ class LiveDiagnosis:
         return bool(self.waiting and self.remaining > 0 and len(self.replaying) < self.capacity)
 
     def submit_ai(self, record, path, evidence):
-        group = regression.case_group(record, path, evidence, record.get('no_diff'))
+        group = regression.case_group(record, path, evidence, self.config)
+        if group.get('ai_skip_reason'):
+            print(f'[AI] {record["path"]} 跳过分析，直接归档。', flush=True)
+            self.writing.add(self.writer.submit(self.publish, record, path, group, {}))
+            return
+        if self.analyze is None:
+            self.analyze = regression.case_analyzer(self.state, self.config, (), live=True)
         future = self.ai.submit(self.analyze, group, record['path'])
         self.analyzing[future] = (record, path, group)
 
@@ -4229,7 +4261,7 @@ class LiveDiagnosis:
         self.blocked_since = None
         while self.waiting and not regression.STOP.is_set():
             record, path = self.waiting.pop(next(iter(self.waiting)))
-            print(f'[实时诊断] {record["path"]} 重放资源不足，先分析日志和源码，汇总时补采波形。', flush=True)
+            print(f'[实时诊断] {record["path"]} 重放资源不足，汇总时补采波形。', flush=True)
             evidence = exhausted_replay(record, self.profile, 'replay resources unavailable during testing')
             self.submit_ai(record, path, evidence)
 
@@ -4246,7 +4278,7 @@ class LiveDiagnosis:
         try:
             outcome = future.result()
         except ERRORS as error:
-            print(f'[实时诊断] {record["path"]} 重放异常，先分析已归档证据。{error}', flush=True)
+            print(f'[实时诊断] {record["path"]} 重放异常，保留已归档证据。{error}', flush=True)
             self.submit_ai(record, path, exhausted_replay(record, self.profile, 'live replay failed'))
             return
         saved = checkpoint_case(case, self.checkpoints, outcome)
@@ -4261,7 +4293,7 @@ class LiveDiagnosis:
             status = '波形已保存'
         self.saved[record['id']] = saved
         regression.write_json(self.index, dict(cases=self.saved, live_wave_bytes=self.used_bytes))
-        print(f'[重放结果] {record["path"]} {status}，进入 AI 队列。', flush=True)
+        print(f'[重放结果] {record["path"]} {status}。', flush=True)
         self.submit_ai(record, path, saved)
 
     def publish(self, record, path, group, item):
@@ -4571,8 +4603,12 @@ def ci_tables(directory, records, total, passed, failed):
     rows = []
     for key, record in cases.items():
         item = details.get(key, {})
+        check = checks.get(key)
+        if check != 'failed':
+            # Ignore stale analysis and repairs from reports produced under the old policy.
+            item = {'wave': item.get('wave', '➖')}
         category = item.get('category', 'unknown')
-        reason = item.get('reason') or ci_symptom(record, item)
+        reason = '' if check == 'pass' else item.get('reason') or ci_symptom(record, item)
         if record['status'] in ('infrastructure_error', 'memory_limit', 'disk_limit', 'log_limit'):
             category, reason = 'environment', CI_REASONS['resource']
         if item.get('ai_error'):
@@ -4581,24 +4617,24 @@ def ci_tables(directory, records, total, passed, failed):
         suffix = hashlib.sha256(key.encode()).hexdigest()[:10]
         case_id = name[1] if name else 'case-' + suffix
         names[case_id] += 1
-        check = checks.get(key)
         states = ['✅' if check == 'pass' else '❌' if check == 'failed' else '➖']
         for stage in ('wave', 'ai', 'build', 'test'):
             state = item.get(stage, '➖')
             stages[stage] += state == '✅'
             states.append(state)
         label = CI_CATEGORIES[category]
-        if check == 'pass' and not item.get('confirmed'):
+        if check == 'pass':
             label = CI_CATEGORIES['sting']
         elif not item.get('confirmed') and category in ('rtl', 'nemu'):
             label = '疑似 ' + label
         rows.append((case_id, suffix, label, reason, *states))
 
-    # Counts partition original non-PASS cases. Diagnostic coverage still includes every one.
+    # Wave collection covers all non-PASS cases. AI and repair only cover failed self-checks.
     outcomes = Counter(checks.values())
     counts = [total, passed, outcomes['pass'], outcomes['failed'], failed - len(checks)]
     for stage in ('wave', 'ai', 'test'):
-        counts.append(f'{stages[stage]}/{failed}' if failed else '➖')
+        eligible = failed if stage == 'wave' else outcomes['failed']
+        counts.append(f'{stages[stage]}/{eligible}' if eligible else '➖')
 
     def line(cells):
         return '| ' + ' | '.join(map(str, cells)) + ' |\n'
@@ -4623,7 +4659,7 @@ def ci_tables(directory, records, total, passed, failed):
     if len(rows) < failed:
         lines.append(f'\n有 {failed - len(rows)} 个失败用例缺少逐例记录。\n')
     lines.append('\n✅ 成功　❌ 失败　➖ 未执行或无记录\n')
-    ai_failed = sum(item['ai'] == '❌' for item in details.values())
+    ai_failed = sum(item['ai'] == '❌' and checks.get(key) == 'failed' for key, item in details.items())
     return ''.join(lines), ai_failed
 
 

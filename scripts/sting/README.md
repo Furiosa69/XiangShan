@@ -163,11 +163,11 @@ python3 scripts/sting/debug.py ci prefill --repository OWNER/XiangShan \
 
 ### 查看结果
 
-**STING Build Test and Debug** 和 `nightly` 在测试期间逐例诊断。各主机完成原测和必要的 No-Diff 自检后，将非 PASS 用例自动交给 `diagnosis_host`。诊断节点优先把释放的资源用于重放，其他节点继续领取测试。每例重放结束后立即进入 AI 队列。关闭 `trace` 或用完重放额度时，直接使用日志和可用源码分析。`slots`、`replay_slots` 和 `ai_slots` 分别控制三类并发。原测和重放共用物理核、内存与磁盘预算。
+**STING Build Test and Debug** 和 `nightly` 在测试期间逐例诊断。各主机完成原测和必要的 No-Diff 自检后，将非 PASS 用例自动交给 `diagnosis_host`。诊断节点优先把释放的资源用于重放，其他节点继续领取测试。只有自检明确失败的用例进入 AI 分析和修复流程。关闭 `trace` 或用完重放额度时，AI 使用日志和可用源码分析。`slots`、`replay_slots` 和 `ai_slots` 分别控制三类并发。原测和重放共用物理核、内存与磁盘预算。
 
 CI 节点暂时没有足够的同一 NUMA 节点空闲物理核或可用内存时，暂停领取并自动重试。资源恢复后继续领取，队列领完或达到停止阈值后完成在途任务并退出。用 `progress --ci` 查看等待节点和时长，在 `ci.log` 中搜索 `[资源等待]` 和 `[资源恢复]`。本地运行和磁盘空间不足仍受 `resources.admission_timeout_seconds` 限制，CI 保留任务总时限。
 
-实时重放遇到 CPU 或内存不足时继续排队，优先使用释放的资源。测试和在途诊断结束后仍未取得资源的用例，交给 `diagnose` 限时重试，再根据可用证据进行 AI 分析。
+实时重放遇到 CPU 或内存不足时继续排队，优先使用释放的资源。测试和在途诊断结束后仍未取得资源的用例，交给 `diagnose` 限时重试。汇总和续诊沿用相同的自检判定。
 
 用 `progress --ci` 同时查看测试、重放、AI 排队和报告发布进度。最后的 `diagnose` 任务核验并复用检查点，补齐遗漏用例，再处理隔离编译和修复复测。
 
@@ -180,7 +180,7 @@ CI 将各主机的标准输出和错误输出合并到运行目录的 `ci.log`�
 在 GitHub Actions 的 **Summary** 查看整体统计和失败用例详情。按 `Case ID` 在共享目录查看对应报告。非数字文件名用匿名编号代替。错误类型是初步分类。修复复测仅统计修复版 EMU 运行原例通过的数量，不计入原测 PASS。
 全部通过显示 `All Passed`，有未通过用例显示 `Issues Found`，达到停止阈值显示 `Threshold Reached`。后两种情况产生警告，正常完成的任务显示成功。`Pending` 表示未执行完的用例数。
 
-`Overall Summary` 中，`PASS` 只统计原测通过。差分失败后自检通过的用例单列为“仅 Diff 失败”，不计入 `FAIL`。自检失败计入 `FAIL`，没有有效自检结论的原测异常计入“待确认”。`Failure Details` 保留全部原测异常，用 `No-Diff` 列区分自检结果。仅 Diff 失败通常标为“疑似 STING”，具体原因仍需核查。波形、AI 分析和修复复测的分母均为原测非 PASS 数。
+`Overall Summary` 中，`PASS` 只统计原测通过。差分失败后自检通过的用例单列为“仅 Diff 失败”，不计入 `FAIL`。自检失败计入 `FAIL`，没有有效自检结论的原测异常计入“待确认”。`Failure Details` 保留全部原测异常，用 `No-Diff` 列区分自检结果。仅 Diff 失败标为“疑似 STING”，原因简述留空。仅 Diff 失败和待确认用例保留日志和波形采集，AI 分析、修复编译和修复复测显示 `➖`。波形采集以原测非 PASS 数为分母，AI 分析和修复复测以自检失败数为分母。分母为零时显示 `➖`。
 
 多机测试中，至少一台测试节点正常结束时，其余节点失败只产生警告。用 `Workers failed` 查看失败节点，所有测试节点均失败时整轮显示 `Failed`。节点退出导致用例未完成时显示 `Incomplete`，用 `Pending` 查看剩余数量。已领取未完成的用例不会自动重派。
 
@@ -201,7 +201,7 @@ tail -f "$RUN_DIR/ci.log"
 
 共享队列由各主机在同一共享盘上创建用例专属目录进行领取。已领取的用例不会自动重派。用 `python3 scripts/sting/regression.py queue-status --run-dir "$RUN_DIR"` 逐例核对已通过、未通过、待领取和已领取未完成的数量。
 
-AI 分析开始后，打开结果目录中的 `README.md` 查看已发布的报告数和用例链接。每完成一例就更新索引，分析失败的用例也会保留可用证据。修复验证显示 `pending` 时，可先查看分析和波形，验证结束后刷新同一份报告。中断后已发布的文件仍可查看。
+重放或归档开始后，打开结果目录中的 `README.md` 查看已发布的报告数和用例链接。每完成一例就更新索引，分析失败的用例也会保留可用证据。修复验证显示 `pending` 时，可先查看分析和波形，验证结束后刷新同一份报告。中断后已发布的文件仍可查看。
 
 以下为成功采集波形并保存复现文件后的失败用例目录。
 
@@ -252,7 +252,7 @@ Run the linked examples from the XiangShan repository root.
 
 1. [Configure and build](#配置与编译). Set `dut.commit`, `paths`, and `ai.command` in [config.json](config.json). For automatic diagnosis, set `SUB2API_API_KEY`. Use `STING_DEBUG_SKILL` to override the default skill path. For Verilator, build with `GSIM=0 EMU_THREADS=8` and run with `--backend verilator`.
 2. [Run cases](#debugpy-使用方法). Use `run` to select cases by size or random seed. Set `--slots` and `--replay-slots` independently for simulations and waveform replays. Omit either option or set it to `0` for automatic scheduling. Set `--ai-slots` (CI input `ai_slots`) to a positive number of concurrent diagnoses, default `2` or `1` for serial execution. Use `targeted` with a matching source checkout and EMU to run one ELF. Select `--diff REF` for differential testing or `--no-diff` for self-checks.
-3. [Run CI](#github-actions) with a per-runner `~/.config/sting/config.json` and a private key file on the diagnosis host. Set `servers` to comma-separated host labels. The build host defaults to the first server and the diagnosis host defaults to the build host. Shared-queue CI starts replays and AI analysis during testing. Set `ci.gsim_reservation_gib` on the build host to reserve 1–16 GiB per GSIM test (default 2). Check `[cache]` in `ci.log` for independent EMU and NEMU hits. Retain referenced builds under `ci.results/.sting-cache/` for replay.
+3. [Run CI](#github-actions) with a per-runner `~/.config/sting/config.json` and a private key file on the diagnosis host. Set `servers` to comma-separated host labels. The build host defaults to the first server and the diagnosis host defaults to the build host. Shared-queue CI replays non-PASS cases during testing. Only failed self-checks enter AI analysis and repair. Set `ci.gsim_reservation_gib` on the build host to reserve 1–16 GiB per GSIM test (default 2). Check `[cache]` in `ci.log` for independent EMU and NEMU hits. Retain referenced builds under `ci.results/.sting-cache/` for replay.
 4. [Share a queue](#regressionpy-使用方法). Run `start` on each host with the same configuration, corpus, shared results directory, and queue name. Set `--total` for the queue and `--num` per host. Check progress with `queue-status`.
 5. [Inspect results](#查看结果). Find CI runs under `ci.results` and local `run` results under `paths.results`. Use `regression.py progress --ci` for global counts and follow `ci.log` for the combined output of each run or batch. Open the run's `README.md` for individual reports. Use `run --diagnose-only` to repeat diagnosis on the latest local run.
 6. [Inspect waveforms](#ai_adapterpy-使用方法). Find the full signal name in GTKWave, then use `waveform` to extract changes between two ticks in the FST or VCD file.

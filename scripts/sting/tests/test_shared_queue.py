@@ -111,7 +111,7 @@ class SharedQueueTests(unittest.TestCase):
             queue.finish(first, peer, dict(id=first['id'], path=first['path'], seed=1, input_sha256='input',
                 status='failed', evidence='t3 different at pc = 0x8000, right = 0x1, wrong = 0x2',
                 attempts=[dict(status='failed', command=['--diff'], log_path='missing.log')],
-                elapsed_seconds=1, no_diff=dict(status='pass')))
+                elapsed_seconds=1, no_diff=dict(status='failed')))
             if not ai_done.wait(10):
                 raise RuntimeError('live analysis waited for the last test')
             return dict(id=entry['id'], path=entry['path'], status='pass', elapsed_seconds=2,
@@ -146,7 +146,7 @@ class SharedQueueTests(unittest.TestCase):
             self.assertEqual(observed, [16])
             self.assertEqual(reservations.count((16, [2])), 3)
             self.assertEqual(live.disk.reserved, 0)
-            self.assertEqual(queue.status()['diff_only'], 1)
+            self.assertEqual(queue.status()['self_check_failed'], 1)
             report = queue.directory.parent / 'failures/0000'
             self.assertEqual((report / 'waveform.fst').read_bytes(), b'test-wave')
             self.assertEqual((report / 'analysis.md').read_text().strip(), 'mock report')
@@ -182,7 +182,7 @@ class SharedQueueTests(unittest.TestCase):
                 release_second.wait(4)
             failed = entry == queue.entries[0]
             return dict(id=entry['id'], path=entry['path'], status='failed' if failed else 'pass',
-                        attempts=[], elapsed_seconds=1)
+                        attempts=[], elapsed_seconds=1, no_diff=dict(status='failed') if failed else None)
 
         def capture(record, *args):
             raise RuntimeError('replay failed after admission')
@@ -218,7 +218,7 @@ class SharedQueueTests(unittest.TestCase):
         def fail():
             entry = peer.claim(owner)
             peer.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
-                                           attempts=[], elapsed_seconds=1))
+                                           attempts=[], elapsed_seconds=1, no_diff=dict(status='failed')))
             return entry
 
         with contextlib.ExitStack() as stack, patch.object(regression, 'case_analyzer', return_value=analyze), \
@@ -319,6 +319,29 @@ class SharedQueueTests(unittest.TestCase):
                 regression.run_queue(queue, queue.config, 0, ci=True)
         self.assertEqual(queue.status()['pending'], 1)
 
+    def test_live_diagnosis_only_queues_failed_self_checks(self):
+        self.cases(4)
+        self.config['queue']['live_diagnosis'] = 'node-a'
+        queue = self.queue()
+        owner = dict(session='remote', hostname='peer')
+        for status in ('pass', 'failed', 'timeout', None):
+            entry = queue.claim(owner)
+            queue.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
+                                           elapsed_seconds=1, attempts=[], no_diff=dict(status=status)))
+        profile = dict(backend='verilator', threads=1, source_manifest='fixture', source_manifest_sha256='a')
+        live = debug.LiveDiagnosis(queue, profile, 1)
+        with contextlib.ExitStack() as stack, patch.object(regression, 'case_analyzer') as adapter, \
+                patch.object(live, 'publish') as publish:
+            adapter.return_value.return_value = {}
+            live.start(stack, regression.DiskBudget(self.root, 0))
+            live.discover()
+            live.drain()
+            self.assertEqual(live.completed, 1)
+            self.assertEqual(live.failed, 0)
+            self.assertEqual(publish.call_count, 4)
+            adapter.return_value.assert_called_once()
+            self.assertEqual(adapter.return_value.call_args.args[1], '0001.elf')
+
     def test_live_diagnosis_deduplicates_notifications_and_does_not_stop_on_ai_error(self):
         self.cases(3)
         self.config['queue']['live_diagnosis'] = 'node-a'
@@ -327,7 +350,7 @@ class SharedQueueTests(unittest.TestCase):
         for i in range(3):
             entry = queue.claim(owner)
             queue.finish(entry, owner, dict(id=entry['id'], path=entry['path'], status='failed',
-                                           elapsed_seconds=1, attempts=[]))
+                                           elapsed_seconds=1, attempts=[], no_diff=dict(status='failed')))
         profile = dict(backend='verilator', threads=1, source_manifest='fixture', source_manifest_sha256='a')
         live = debug.LiveDiagnosis(queue, profile, 1)
         observed = []
