@@ -3267,6 +3267,8 @@ def static_ci(action):
             root = ci_path(root) if root else None
         try:
             result = regression.summarize(directory)
+            if regression.STOP.is_set():
+                return 130
             slots = regression.nonnegative(os.environ.get('STING_SLOTS', '0'))
             replay_slots = regression.nonnegative(os.environ.get('STING_REPLAY_SLOTS', '0'))
             ai_slots = regression.positive(os.environ.get('STING_AI_SLOTS', str(regression.DEFAULT_AI_SLOTS)))
@@ -3307,6 +3309,9 @@ def static_ci(action):
                 diagnosis_host=os.environ.get('STING_DIAGNOSIS_HOST', ''), slots=slots, replay_slots=replay_slots,
                 debug_ai=regression.debug_ai(), ai_slots=ai_slots,
                 framework_ref=os.environ.get('STING_FRAMEWORK_REF', os.environ['GITHUB_SHA'])))
+            # A running finalize step may receive cancellation after diagnosis.
+            if regression.STOP.is_set():
+                return 130
             subprocess.run(['gh', 'api', '--method', 'POST',
                             f'repos/{os.environ["GITHUB_REPOSITORY"]}/actions/workflows/sting-regression.yml/dispatches',
                             '--input', '-'], input=json.dumps(payload), text=True, check=True)
@@ -4406,7 +4411,7 @@ class LiveDiagnosis:
 
 
 def release_worker(arguments):
-    # The Actions shell runs this only after the worker pipeline has exited.
+    # Actions runs this step only after worker failure and skips it on cancellation.
     # A disconnected host or an orphaned EMU must never lose its claim on a timer.
     require_host(arguments.server)
     directory = run_directory(arguments.root)

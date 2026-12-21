@@ -994,6 +994,16 @@ class CIPipelineTests(unittest.TestCase):
             self.assertEqual(debug.static_ci('finalize'), 0)
             dispatch.assert_called_once()
             dispatch.reset_mock()
+            with patch.object(regression, 'STOP', threading.Event()) as stop:
+                stop.set()
+                diagnose.reset_mock()
+                self.assertEqual(debug.static_ci('finalize'), 130)
+                diagnose.assert_not_called()
+                stop.clear()
+                with patch.object(debug, 'preserve_waves', side_effect=lambda _: stop.set()):
+                    self.assertEqual(debug.static_ci('finalize'), 130)
+                diagnose.assert_called_once()
+                dispatch.assert_not_called()
             for worker, code in [('cancelled', 0), ('failure', 1)]:
                 with patch.dict(os.environ, STING_WORKER_RESULT=worker):
                     self.assertEqual(debug.static_ci('finalize'), code)
@@ -1135,14 +1145,14 @@ class CIPipelineTests(unittest.TestCase):
                 self.assertEqual(debug.main(), 0)
                 self.assertEqual(stage.call_args.args[0].ci_action, action)
 
-    def test_new_workflow_uses_independent_always_diagnosis_and_report(self):
+    def test_debug_and_regression_workflow_configuration(self):
         workflow = (debug.ROOT / '.github/workflows/sting-debug.yml').read_text()
         self.assertIn('workflow_call:', workflow)
         hosted, runners = workflow.split('  readiness:\n', 1)
         self.assertIn('actions/checkout@', hosted)
         self.assertNotIn('actions/checkout@', runners)
         self.assertEqual(runners.count('- *sting-framework'), 4)
-        self.assertEqual(runners.count('working-directory: ${{ steps.framework.outputs.path }}'), 5)
+        self.assertEqual(runners.count('working-directory: ${{ steps.framework.outputs.path }}'), 6)
         for field in ('num', 'selection', 'threads', 'slots', 'replay_slots', 'trace', 'backend'):
             self.assertIn('inputs.' + field, runners)
         self.assertIn('inputs.test_branch', hosted)
@@ -1190,15 +1200,26 @@ class CIPipelineTests(unittest.TestCase):
                 self.assertIn('2>&1 | python3 scripts/sting/debug.py ci log ' + stage, text)
         self.assertIn("inputs.mode != 'targeted' && inputs.mode != 'nightly'", scheduler)
         self.assertNotIn('pull_request:', scheduler)
-        self.assertIn("always() && needs.build.result == 'success'", workflow)
-        self.assertIn('ci release --root "$STING_RUN_DIR" --server "$STING_SERVER"', workflow)
         diagnose_job = workflow.split('\n  diagnose:', 1)[1].split('\n  report:', 1)[0]
         self.assertIn('id: sting', diagnose_job)
         self.assertIn('- *sting-warning', diagnose_job)
-        self.assertIn("always() && needs.configure.result == 'success'", workflow)
         self.assertIn('fail-fast: false', workflow)
         self.assertNotIn('pull_request:', workflow)
 
+    def test_followup_jobs_tolerate_worker_failure_but_skip_cancellation(self):
+        workflow = (debug.ROOT / '.github/workflows/sting-debug.yml').read_text()
+        scheduler = (debug.ROOT / '.github/workflows/sting-regression.yml').read_text()
+        for text, job, prerequisite in [(workflow, 'diagnose', 'build'), (workflow, 'report', 'configure'),
+                                        (scheduler, 'summarize', 'plan')]:
+            with self.subTest(job=job):
+                header = text.split(f'\n  {job}:\n', 1)[1].split('    steps:', 1)[0]
+                self.assertIn("    if: ${{ !cancelled() && needs." + prerequisite + ".result == 'success' }}",
+                              header.splitlines())
+        worker = workflow.split('\n  test:', 1)[1].split('\n  diagnose:', 1)[0]
+        self.assertNotIn('trap ', worker)
+        release = worker.split('ci worker-complete', 1)[1].split('      - &sting-warning', 1)[0]
+        self.assertIn("if: ${{ failure() && !cancelled() && steps.sting.outcome == 'failure' }}", release)
+        self.assertIn('ci release --root "$STING_RUN_DIR" --server "$STING_SERVER"', release)
 
     def test_nemu_pin_and_explicit_sha_configure_without_remote(self):
         pin = regression.load(debug.DEPLOYMENT)['ci']['nemu_ref']

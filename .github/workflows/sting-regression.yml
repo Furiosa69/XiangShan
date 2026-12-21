@@ -248,7 +248,7 @@ jobs:
 
   summarize:
     needs: [config, plan, run]
-    if: ${{ always() && needs.plan.result == 'success' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ${{ fromJSON(needs.config.outputs.labels) }}
     timeout-minutes: 120
     permissions:

@@ -325,14 +325,18 @@ jobs:
       - name: Run shared queue on assigned host
         id: sting
         working-directory: ${{ steps.framework.outputs.path }}
-        env:
+        env: &sting-worker-env
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
           STING_WORKER_RUN: ${{ needs.configure.outputs.worker_run }}
           STING_SERVER: ${{ matrix.server }}
         run: |
-          trap 'python3 -u scripts/sting/debug.py ci release --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker' ERR
           python3 -u scripts/sting/debug.py ci worker --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker
           python3 scripts/sting/debug.py ci worker-complete
+      - name: Release unfinished cases after worker failure
+        if: ${{ failure() && !cancelled() && steps.sting.outcome == 'failure' }}
+        working-directory: ${{ steps.framework.outputs.path }}
+        env: *sting-worker-env
+        run: python3 -u scripts/sting/debug.py ci release --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker
       - &sting-warning
         name: Show STING findings
         if: steps.sting.outputs.sting_warning
@@ -342,7 +346,7 @@ jobs:
 
   diagnose:
     needs: [configure, build, test]
-    if: ${{ always() && needs.build.result == 'success' }}
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ${{ fromJSON(needs.configure.outputs.diagnosis_labels) }}
     timeout-minutes: 7200
     steps:
@@ -358,7 +362,7 @@ jobs:
 
   report:
     needs: [configure, readiness, build, test, diagnose]
-    if: ${{ always() && needs.configure.result == 'success' }}
+    if: ${{ !cancelled() && needs.configure.result == 'success' }}
     runs-on: ${{ fromJSON(needs.configure.outputs.diagnosis_labels) }}
     timeout-minutes: 30
     steps:
