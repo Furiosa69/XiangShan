@@ -327,13 +327,138 @@ class SharedQueueTests(unittest.TestCase):
         self.assertTrue(regression.STOP.is_set())
         self.assertEqual(queue.status()['pending'], 1)
 
-    def test_ci_disk_guard_still_times_out(self):
+    def test_ci_disk_wait_recovers_and_preserves_in_flight_results(self):
+        self.cases(3)
+        queue = self.queue()
+        reserve = regression.DiskBudget.reserve
+        calls = []
+
+        def fluctuate(budget, amount):
+            calls.append(budget.reserved)
+            if len(calls) == 2:
+                self.assertGreater(budget.reserved, 0)
+                raise regression.DiskBusy('disk guard: insufficient local scratch space')
+            return reserve(budget, amount)
+
+        with patch.object(regression.DiskBudget, 'reserve', fluctuate), \
+                patch.object(regression.DiskBudget, 'capacity', side_effect=[0, 2, 2, 2, 2]), \
+                patch.object(regression, 'admit', return_value=dict(slots=[self.slot] * 2)), \
+                patch.object(regression.STOP, 'wait'), patch('builtins.print') as messages:
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, ci=True), 0)
+        self.assertEqual(queue.status()['passed'], 3)
+        self.assertIn('资源等待', str(messages.call_args_list))
+        self.assertIn('资源恢复', str(messages.call_args_list))
+        self.assertFalse(list(queue.directory.glob('sessions/*/admission.json')))
+
+    def test_ci_disk_wait_before_staging_never_claims_until_recovered(self):
         self.cases(1)
         queue = self.queue()
-        with patch.object(regression.DiskBudget, 'capacity', return_value=0):
-            with self.assertRaisesRegex(RuntimeError, 'admission timed out'):
-                regression.run_queue(queue, queue.config, 0, ci=True)
-        self.assertEqual(queue.status()['pending'], 1)
+        check = regression.DiskBudget.check
+        def low_once(budget, amount=0):
+            if not resumed.is_set():
+                raise regression.DiskBusy('disk guard')
+            return check(budget, amount)
+
+        def resume(_):
+            self.assertEqual(queue.status()['pending'], 1)
+            resumed.set()
+
+        resumed = threading.Event()
+        with patch.object(regression.DiskBudget, 'check', low_once), \
+                patch.object(regression.STOP, 'wait', side_effect=resume), \
+                patch.object(regression, 'admit', return_value=dict(slots=[self.slot])):
+            self.assertEqual(regression.run_queue(queue, queue.config, 0, ci=True), 0)
+        self.assertEqual(queue.status()['passed'], 1)
+
+    def test_ci_release_requires_local_exit_and_only_requeues_unfinished_owned_cases(self):
+        self.cases(4)
+        queue = self.queue()
+        host = regression.socket.gethostname()
+        owner = dict(session='lost', hostname=host)
+        session = queue.directory / 'sessions/lost'
+        session.mkdir()
+        regression.atomic_json(session / 'started.json', dict(owner, worker_run='42-1'))
+        done, lost, lost2 = [queue.claim(owner) for _ in range(3)]
+        queue.finish(done, owner, dict(id=done['id'], path=done['path'], status='failed',
+                                       elapsed_seconds=1, attempts=[]))
+        queue.claim(dict(session='active', hostname='peer'))
+        peer = regression.SharedQueue(queue.directory)
+        self.assertFalse(peer.pending_hint())
+        self.assertEqual(queue.release_unfinished(host, '42-2'), 0)
+        self.assertEqual(queue.release_unfinished('other', '42-1'), 0)
+        args = SimpleNamespace(server=host.split('.')[0], root=self.root)
+        with patch.dict(os.environ, STING_WORKER_RUN='42-1', GITHUB_RUN_ID='42'), \
+                patch.object(debug, 'run_directory', return_value=queue.directory), \
+                patch.object(regression, 'local_scratch', return_value=self.root / 'scratch'):
+            with regression.HostLock(self.root / 'scratch'), self.assertRaisesRegex(RuntimeError, 'another STING'):
+                debug.release_worker(args)
+            self.assertFalse(peer.pending_hint())
+            debug.release_worker(args)
+        self.assertTrue(peer.pending_hint())
+        self.assertEqual(queue.status()['pending'], 2)
+        self.assertEqual(queue.status()['unfinished'], 1)
+        self.assertEqual(queue.status()['failed'], 1)
+        self.assertTrue((session / 'released' / lost['id'] / 'owner.json').exists())
+        successor = dict(session='new', hostname='node-b')
+        self.assertEqual(peer.claim(successor), lost)
+        self.assertEqual(queue.release_unfinished(host, '42-1'), 0)
+        with self.assertRaisesRegex(RuntimeError, 'ownership'):
+            queue.finish(lost, owner, dict(id=lost['id'], path=lost['path']))
+        with patch.object(debug, 'worker_result', return_value=('success', ['node-a'])), \
+                patch.object(regression, 'queue_preflight'), \
+                patch.object(regression, 'admit', return_value=dict(slots=[self.slot])):
+            debug.recover_queue(queue.directory)
+        self.assertEqual(queue.status()['passed'], 1)
+        self.assertEqual(queue.status()['unfinished'], 2)
+        self.assertEqual(queue.status()['pending'], 0)
+        self.assertTrue((session / 'released' / lost2['id']).exists())
+
+    def test_ci_cleanup_only_removes_verified_historical_local_copies(self):
+        host = regression.socket.gethostname()
+        results = self.root / 'results'
+        scratch = self.root / 'scratch'
+        run = results / 'result-old'
+        run.mkdir(parents=True)
+        (run / '.github-run-id').write_text('42')
+        key = 'd' * 24
+        case = scratch / 'sting-replay-old' / key
+        case.mkdir(parents=True)
+        emu = case / 'emu'
+        emu.write_bytes(b'old')
+        wave = case / 'waveform.fst'
+        wave.write_bytes(b'keep')
+        (case / 'nemu.so').symlink_to(wave)
+        marker = case / 'evidence.json'
+        regression.atomic_json(marker, dict(case_id=key, hostname=host, debug_emu_sha256=regression.digest(emu),
+            nemu_sha256=regression.digest(wave),
+            original_simulation=dict(build_profile=str(run / '.sting/ci/profile.json'))))
+        session = 'e' * 32
+        local = scratch / run.name / host / session
+        (local / key).mkdir(parents=True)
+        archived = run / '.sting/claims' / key[:2] / key
+        archived.mkdir(parents=True)
+        state = run / '.sting/sessions' / session
+        state.mkdir(parents=True)
+        regression.atomic_json(state / 'complete.json', dict(session=session, hostname=host))
+        log = local / key / 'attempt-0.log'
+        log.write_bytes(b'original')
+        remote = archived / log.name
+        remote.write_bytes(b'changed')
+        regression.clean_ci_scratch(self.config, 'new')
+        self.assertTrue(emu.exists())
+        for path in [marker, emu, log, local, wave]:
+            os.utime(path, (1, 1))
+        regression.clean_ci_scratch(self.config, run.name)
+        self.assertTrue(emu.exists())
+        regression.clean_ci_scratch(self.config, 'new')
+        self.assertFalse(emu.exists())
+        self.assertTrue(log.exists())
+        self.assertTrue((case / 'nemu.so').is_symlink())
+        self.assertEqual(wave.read_bytes(), b'keep')
+        remote.write_bytes(log.read_bytes())
+        regression.clean_ci_scratch(self.config, 'new')
+        self.assertFalse(log.exists())
+        self.assertEqual(remote.read_bytes(), b'original')
 
     def test_live_diagnosis_deduplicates_notifications_and_does_not_stop_on_ai_error(self):
         self.cases(3)

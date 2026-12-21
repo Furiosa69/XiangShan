@@ -433,8 +433,11 @@ class DiskBudget:
         self.lock = threading.Lock()
 
     def check(self, additional=0):
-        if shutil.disk_usage(self.root).free < self.floor + additional:
-            raise DiskBusy('disk guard: insufficient local scratch space')
+        free = shutil.disk_usage(self.root).free
+        required = self.floor + additional
+        if free < required:
+            raise DiskBusy(f'disk guard: insufficient local scratch space, free={free / GIB:.2f} GiB, '
+                           f'required={required / GIB:.2f} GiB')
 
     def capacity(self, per_case):
         with self.lock:
@@ -1317,8 +1320,9 @@ def execute(command, directory, environment, cpu, settings, log_path, cgroup_nam
     disk = DiskBudget(directory, settings['resources']['minimum_disk_free_gib'])
     with CaseCgroup(settings['resources'], cgroup_name, cpu_count=len(cpus)) as group:
         with log_path.open('wb') as log, open(telemetry_path if retain_telemetry else os.devnull, 'w') as telemetry:
+            inherited = (settings['_worker_lock_fd'],) if '_worker_lock_fd' in settings else ()
             process = subprocess.Popen(command, cwd=directory, env=environment, stdout=subprocess.PIPE,
-                                       stderr=subprocess.STDOUT, start_new_session=True)
+                                       stderr=subprocess.STDOUT, start_new_session=True, pass_fds=inherited)
             try:
                 os.sched_setaffinity(process.pid, set(cpus))
                 group.attach(process.pid)
@@ -1959,6 +1963,11 @@ def self_check_status(record, check):
 
 
 def run_checked_case(config, entry, slot, scratch, run_id, directory, artifacts):
+    # Preserve the dispatch floor for new admissions. Already reserved work can
+    # use the headroom, but still stop on a real disk emergency or ENOSPC.
+    if '_worker_lock_fd' in config:
+        floor = min(config['resources']['minimum_disk_free_gib'], case_disk_bytes(config, entry) / GIB)
+        config = dict(config, resources=dict(config['resources'], minimum_disk_free_gib=floor))
     # Keep the same claim and admitted cores until both attempts have finished.
     record = run_case(config, entry, slot, scratch, run_id)
     if not config['execution'].get('crosscheck_diff') or not needs_no_diff(record) or STOP.is_set():
@@ -2806,6 +2815,7 @@ class SharedQueue:
         self.artifacts = load(self.directory / 'artifacts.json')
         self.contract = ready['contract']
         self.cursor = 0
+        self.releases = set()
 
     @classmethod
     def join(cls, config, queue_name, inherit_selection=()):
@@ -2882,6 +2892,44 @@ class SharedQueue:
             return entry
         return None
 
+    def release_unfinished(self, hostname, worker_run):
+        # Called on the original host only, after the worker exited and while
+        # holding its local HostLock. NFS is mounted with nolock on the cluster.
+        if not worker_run:
+            raise ValueError('missing worker run identifier')
+        sessions = {}
+        for path in (self.directory / 'sessions').glob('*/started.json'):
+            info = load(path)
+            if (info.get('hostname') == hostname and info.get('worker_run') == worker_run
+                    and info.get('session') == path.parent.name and not (path.parent / 'complete.json').exists()):
+                sessions[path.parent.name] = path.parent
+        if not sessions:
+            return 0
+        count = 0
+        for entry in self.entries:
+            claim = self.directory / 'claims' / entry['id'][:2] / entry['id']
+            if (claim / 'result.json').exists():
+                continue
+            try:
+                owner = load(claim / 'owner.json')
+            except FileNotFoundError:
+                # Another host may be returning its own claims concurrently.
+                continue
+            session = sessions.get(owner.get('session'))
+            if (session is None or owner.get('hostname') != hostname or
+                    owner.get('id') != entry['id'] or owner.get('path') != entry['path']):
+                continue
+            archive = session / 'released'
+            archive.mkdir(exist_ok=True)
+            # Only one host may release this session. Keep its original owner
+            # record, then let workers compete with the same atomic mkdir.
+            claim.rename(archive / entry['id'])
+            count += 1
+        for session in sessions.values():
+            if (session / 'released').is_dir():
+                atomic_json(session / 'released.json', dict(time=time.time(), host=hostname))
+        return count
+
     def pending_hint(self):
         if self.stopped():
             return False
@@ -2890,6 +2938,12 @@ class SharedQueue:
             if not (self.directory / 'claims' / case_id[:2] / case_id).exists():
                 return True
             self.cursor += 1
+        # A node may have returned claims behind this worker's cursor.
+        released = set((self.directory / 'sessions').glob('*/released.json'))
+        if released - self.releases:
+            self.releases = released
+            self.cursor = 0
+            return self.pending_hint()
         return False
 
     def finish(self, entry, owner, record):
@@ -2976,16 +3030,79 @@ class SharedQueue:
                     instructions_per_slot_second=total / elapsed if measured and elapsed > 0 else None,
                     extrapolation_eligible=False,
                     extrapolation_note='非代表性样本禁止外推；共享队列不是冻结的 pilot100 验收',
-                    unfinished_note='unfinished 包含正在运行和异常退出遗留的领取；不会自动重派')
+                    unfinished_note='unfinished 包含正在运行或尚未安全释放的领取')
 
 
-def queue_preflight(config):
+def clean_ci_scratch(config, current):
+    """Under the local host lock, prune only recognizable, disposable CI copies."""
+    root = Path(config['paths']['scratch']).resolve()
+    results = Path(config['paths']['results']).resolve()
+    hostname = socket.gethostname()
+    cutoff = time.time() - 86400
+    removed = 0
+
+    def owned(path):
+        return path.resolve() == path and path.stat().st_uid == os.getuid()
+
+    def discard(path, expected):
+        nonlocal removed
+        if (expected and path.is_file() and owned(path) and path.stat().st_mtime < cutoff
+                and digest(path) == expected):
+            size = path.stat().st_size
+            path.unlink()
+            removed += size
+
+    # Leave waveforms, reports, checkpoints and all shared files in place.
+    for marker in root.glob('sting-replay-*/*/evidence.json'):
+        try:
+            if not owned(marker) or marker.stat().st_mtime >= cutoff or marker.stat().st_size > 4 * 1024 ** 2:
+                continue
+            info = load(marker)
+            profile = Path(info['original_simulation']['build_profile'])
+            run = profile.parents[2]
+            if (run.parent != results or run.name == current or profile != run / '.sting/ci/profile.json'
+                    or not (run / '.github-run-id').is_file() or info['hostname'] != hostname
+                    or marker.parent.name != info['case_id']):
+                continue
+            for filename, key in [('emu', 'debug_emu_sha256'), ('nemu.so', 'nemu_sha256'),
+                                  ('input.elf', 'input_sha256'), ('input.elf.zst', 'input_sha256')]:
+                discard(marker.parent / filename, info.get(key))
+        except (OSError, ValueError, TypeError, KeyError, IndexError, RuntimeError):
+            continue
+    for session in root.glob(f'result*/{hostname}/*'):
+        try:
+            run = session.parent.parent.name
+            if (run == current or not re.fullmatch('[0-9a-f]{32}', session.name) or not owned(session)
+                    or session.stat().st_mtime >= cutoff or not (results / run / '.github-run-id').is_file()):
+                continue
+            state = results / run / '.sting'
+            record = load(state / 'sessions' / session.name / 'complete.json')
+            if record['session'] != session.name or record['hostname'] != hostname:
+                continue
+            for log in session.glob('*/attempt-*.log'):
+                case = log.parent.name
+                if not re.fullmatch('[0-9a-f]{24}', case):
+                    continue
+                archived = state / 'claims' / case[:2] / case / log.name
+                if archived.is_file() and not archived.is_symlink():
+                    discard(log, digest(archived))
+                    with contextlib.suppress(OSError):
+                        log.parent.rmdir()
+            with contextlib.suppress(OSError):
+                session.rmdir()
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+            continue
+    if removed:
+        print(f'[磁盘清理] 已清理历史 CI 暂存副本 {removed / GIB:.2f} GiB。', flush=True)
+
+
+def queue_preflight(config, *, ci=False):
     if 'EPYC' not in read('/proc/cpuinfo'):
         raise RuntimeError('real regressions require an EPYC server')
     for command in [['free', '-h'], ['nproc'], ['lscpu', '-e'], ['uptime']]:
         completed = subprocess.run(command, capture_output=True, text=True, check=True)
         print(completed.stdout, end='', flush=True)
-    local_scratch(config['paths']['scratch'], config['resources']['minimum_disk_free_gib'])
+    local_scratch(config['paths']['scratch'], 0 if ci else config['resources']['minimum_disk_free_gib'])
 
 
 def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
@@ -3013,9 +3130,15 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
     workers = worker_count(case_count, slots)
     checks = dict(diff_only=0, self_check_failed=0, stop_after_failures=queue.failure_limit)
     session_record = dict(owner, requested=number, slots=slots, started_at=time.time())
+    if ci:
+        session_record['worker_run'] = os.environ.get('STING_WORKER_RUN')
     atomic_json(output / 'started.json', session_record)
     print(f'host={hostname} queue={queue.directory} num={number or "ALL"} concurrency={slots or "auto"}', flush=True)
-    with HostLock(config['paths']['scratch']), contextlib.ExitStack() as stack:
+    with HostLock(config['paths']['scratch']) as host_lock, contextlib.ExitStack() as stack:
+        if ci:
+            # Keep the host fenced even if the controller dies before an EMU.
+            config = dict(config, _worker_lock_fd=host_lock.handle.fileno())
+            clean_ci_scratch(config, output_directory(queue.directory).name)
         if live is not None:
             try:
                 live.start(stack, disk)
@@ -3027,11 +3150,36 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
         scratch.mkdir(parents=True)
         try:
             artifact_files = simulation_files(config)
-            disk.check(sum(Path(config['paths'][key]).stat().st_size for key, _ in artifact_files))
-            for key, local_name in artifact_files:
-                shutil.copy2(config['paths'][key], scratch / local_name)
-                if digest(scratch / local_name) != queue.artifacts[key]['sha256']:
-                    raise RuntimeError('artifact changed during local staging')
+            staging_size = sum(Path(config['paths'][key]).stat().st_size for key, _ in artifact_files)
+            staging_wait = None
+            while True:
+                try:
+                    disk.check(staging_size)
+                    for key, local_name in artifact_files:
+                        shutil.copy2(config['paths'][key], scratch / local_name)
+                        if digest(scratch / local_name) != queue.artifacts[key]['sha256']:
+                            raise RuntimeError('artifact changed during local staging')
+                    if staging_wait is not None:
+                        print(f'[资源恢复] {hostname} 磁盘空间已恢复，仿真器暂存完成。', flush=True)
+                    break
+                except (DiskBusy, OSError) as error:
+                    if not ci or (isinstance(error, OSError) and error.errno != errno.ENOSPC):
+                        raise
+                    for _, filename in artifact_files:
+                        (scratch / filename).unlink(missing_ok=True)
+                    if not queue.pending_hint():
+                        exhausted = True
+                        break
+                    deadline = config['execution'].get('shard_timeout_seconds')
+                    if STOP.is_set() or (deadline is not None and time.monotonic() - started >= deadline):
+                        raise RuntimeError('worker stopped while waiting for local staging space')
+                    staging_wait = staging_wait or time.time()
+                    atomic_json(output / 'admission.json', dict(error=str(error), time=time.time(),
+                                waiting_since=staging_wait, active=0))
+                    print(f'[资源等待] {hostname} 暂存仿真器所需磁盘空间不足，暂停领取。{error}', flush=True)
+                    heartbeat.touch()
+                    STOP.wait(15 if deadline is None else min(15, max(0, deadline - time.monotonic() + started)))
+            (output / 'admission.json').unlink(missing_ok=True)
             active = {}
             notify_live = False
             waiting_since = None
@@ -3072,33 +3220,47 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                                 raise
                             # A CI worker may become useful again long after the local
                             # admission timeout. Do not claim work until it has a slot.
-                            if ci and isinstance(error, ResourceBusy):
+                            if ci:
                                 stalled = now
                             elif not occupied and now - stalled > resources['admission_timeout_seconds']:
                                 raise RuntimeError('resource admission timed out; '
                                                    'unclaimed cases remain pending') from error
                             if now >= next_notice:
                                 idle = not active
-                                if idle and waiting_since is None:
+                                if (idle or isinstance(error, DiskBusy)) and waiting_since is None:
                                     waiting_since = time.time()
                                 state = dict(error=str(error), time=time.time(), waiting_since=waiting_since,
                                              active=len(active))
                                 atomic_json(output / 'admission.json', state)
-                                if ci and idle:
+                                if ci and (idle or isinstance(error, DiskBusy)):
                                     print(f'[资源等待] {hostname} 暂停领取，继续检查资源。{error}', flush=True)
                                 next_notice = now + (60 if idle else 15)
                         else:
-                            if waiting_since is not None and ci:
-                                print(f'[资源恢复] {hostname} 等待 {time.time() - waiting_since:.0f} 秒后恢复领取。',
-                                      flush=True)
-                            waiting_since = None
-                            next_notice = 0
-                            (output / 'admission.json').unlink(missing_ok=True)
                             write_snapshot(output / 'resources.json', snapshot)
                             for slot in snapshot['slots'][:room]:
                                 if STOP.is_set():
                                     break
-                                disk.reserve(per_case)
+                                # Space can change during CPU sampling or staging of earlier slots.
+                                try:
+                                    disk.reserve(per_case)
+                                except DiskBusy as error:
+                                    if not ci:
+                                        raise
+                                    waiting_since = waiting_since or time.time()
+                                    if time.monotonic() >= next_notice:
+                                        atomic_json(output / 'admission.json', dict(error=str(error), time=time.time(),
+                                                    waiting_since=waiting_since, active=len(active)))
+                                        print(f'[资源等待] {hostname} 磁盘预留不足，暂停领取，'
+                                              f'保留在途任务 {len(active)} 个。{error}', flush=True)
+                                        next_notice = time.monotonic() + 15
+                                    break
+                                if waiting_since is not None and ci:
+                                    print(f'[资源恢复] {hostname} 等待 {time.time() - waiting_since:.0f} 秒后恢复领取。',
+                                          flush=True)
+                                if waiting_since is not None or next_notice:
+                                    waiting_since = None
+                                    next_notice = 0
+                                    (output / 'admission.json').unlink(missing_ok=True)
                                 try:
                                     entry = queue.claim(owner)
                                 except Exception:
@@ -3117,6 +3279,8 @@ def run_queue(queue, config, number, slots=0, *, ci=False, live=None):
                     if occupied:
                         stalled = time.monotonic()
                     done, _ = wait(active, timeout=0.25, return_when=FIRST_COMPLETED) if active else (set(), set())
+                    if ci and done and exhausted and not queue.stopped():
+                        exhausted = not queue.pending_hint()
                     notify_live = bool(done and live is not None and live.prioritize_replay())
                     for future in done:
                         entry, slot = active.pop(future)

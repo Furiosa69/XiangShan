@@ -330,6 +330,7 @@ jobs:
           STING_WORKER_RUN: ${{ needs.configure.outputs.worker_run }}
           STING_SERVER: ${{ matrix.server }}
         run: |
+          trap 'python3 -u scripts/sting/debug.py ci release --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker' ERR
           python3 -u scripts/sting/debug.py ci worker --root "$STING_RUN_DIR" --server "$STING_SERVER" 2>&1 | python3 scripts/sting/debug.py ci log worker
           python3 scripts/sting/debug.py ci worker-complete
       - &sting-warning

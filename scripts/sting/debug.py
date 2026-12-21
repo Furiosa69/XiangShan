@@ -1355,6 +1355,12 @@ def capture(record, config, artifacts, profile, root, limits, deadline, remainin
         print(f'[重放监控] {record["path"]}：部分 /proc 信息无权限，匿名文件占用仅能部分统计；'
               '工作目录监控和单文件硬上限仍有效。', flush=True)
     regression.write_json(directory / 'evidence.json', evidence)
+    if os.environ.get('STING_CI') and config.get('queue', {}).get('archive_failure_logs'):
+        # Staged copies are only needed during replay. The originals and
+        # verified reproduction bundle remain available for diagnosis.
+        for _, filename in staged_files:
+            with contextlib.suppress(OSError):
+                (directory / filename).unlink(missing_ok=True)
     return evidence
 
 
@@ -4399,6 +4405,39 @@ class LiveDiagnosis:
             regression.STOP.wait(1)
 
 
+def release_worker(arguments):
+    # The Actions shell runs this only after the worker pipeline has exited.
+    # A disconnected host or an orphaned EMU must never lose its claim on a timer.
+    require_host(arguments.server)
+    directory = run_directory(arguments.root)
+    worker_marker(directory, arguments.server)  # Validate run and attempt.
+    queue = regression.SharedQueue(directory)
+    scratch = regression.local_scratch(queue.config['paths']['scratch'], 0)
+    with regression.HostLock(scratch):
+        count = queue.release_unfinished(socket.gethostname(), os.environ['STING_WORKER_RUN'])
+    print(f'[队列接管] {arguments.server} 已释放 {count} 个未写回结果的用例。', flush=True)
+
+
+def recover_queue(directory):
+    # Other workers may already have drained their queues when a host exits.
+    # The matrix has ended. Only run cases available through the usual mkdir.
+    state = regression.state_directory(directory)
+    if not any((state / 'sessions').glob('*/released.json')):
+        return
+    result, missing = worker_result(directory)
+    if result != 'success' or not missing:
+        return
+    queue = regression.SharedQueue(directory)
+    if not queue.pending_hint():
+        return
+    runtime = copy.deepcopy(queue.config)
+    runtime['servers'][0]['name'] = socket.gethostname()
+    print('[队列接管] 测试节点已结束，诊断节点补跑剩余用例。', flush=True)
+    regression.queue_preflight(runtime, ci=True)
+    if regression.run_queue(queue, runtime, 0, slots=runtime['execution'].get('slots', 0), ci=True):
+        raise RuntimeError('recovery worker failed')
+
+
 def worker(arguments):
     root = Path(arguments.root)
     bind_sources(root)
@@ -4415,7 +4454,7 @@ def worker(arguments):
     runtime['servers'][0]['name'] = socket.gethostname()
     if not any(server['name'].split('.')[0] == actual for server in config['servers']):
         raise ValueError('runner is not in the configured server list')
-    regression.queue_preflight(runtime)
+    regression.queue_preflight(runtime, ci=True)
     live = None
     if (os.environ.get('STING_CI') and config['queue'].get('live_diagnosis') == actual
             and routes()['diagnosis_labels'][-1] == actual):
@@ -4476,6 +4515,8 @@ def diagnose_ci(arguments):
     identity = regression.load(root / 'build-identity.json')
     if regression.digest(config['paths']['nemu']) != identity['artifacts']['nemu']['sha256']:
         raise ValueError('NEMU changed after build')
+    if os.environ.get('STING_CI'):
+        recover_queue(directory)
     try:
         return regression.diagnose(directory, allow_incomplete=True, replay_slots=config['replay'].get('slots', 0),
                                    ai_slots=getattr(arguments, 'ai_slots', regression.DEFAULT_AI_SLOTS))
@@ -4804,9 +4845,10 @@ def ci_arguments(parser):
     build_parser.add_argument('--selection', choices=['random', 'smallest'], default='random')
     build_parser.add_argument('--selection-seed', type=regression.nonnegative, default=1)
     build_parser.add_argument('--stop-after-failures', type=regression.nonnegative, default=5)
-    worker_parser = commands.add_parser('worker')
-    worker_parser.add_argument('--root', required=True)
-    worker_parser.add_argument('--server', required=True)
+    for action in ('worker', 'release'):
+        worker_parser = commands.add_parser(action)
+        worker_parser.add_argument('--root', required=True)
+        worker_parser.add_argument('--server', required=True)
     diagnose_parser = commands.add_parser('diagnose')
     diagnose_parser.add_argument('--root', required=True)
     regression.add_ai_slots_argument(diagnose_parser)
@@ -4832,7 +4874,7 @@ def ci_command(arguments):
     if action in ('config', 'configure'):
         regression.debug_ai()
     if os.environ.get('STING_CI') and action not in ('configure', 'config'):
-        if action not in ('run', 'worker', 'worker-complete'):
+        if action not in ('run', 'worker', 'release', 'worker-complete'):
             role = 'build_labels' if action == 'build' else 'diagnosis_labels'
             require_host(routes()[role][-1])
         if hasattr(arguments, 'root'):
@@ -4842,7 +4884,7 @@ def ci_command(arguments):
     if arguments.ci_action == 'configure':
         configure()
         return 0
-    actions = {'readiness': readiness, 'build': build, 'worker': worker,
+    actions = {'readiness': readiness, 'build': build, 'worker': worker, 'release': release_worker,
                'diagnose': diagnose_ci, 'publish': publish_ci}
     return actions[arguments.ci_action](arguments) or 0
 

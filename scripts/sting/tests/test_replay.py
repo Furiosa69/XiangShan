@@ -240,6 +240,20 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(result['temporal_check']['timescale'], result['inventory']['timescale'])
         self.assertFalse(result['baseline_check']['verified'])
 
+    def test_ci_replay_discards_staging_copies_after_recording_evidence(self):
+        self.config['queue']['archive_failure_logs'] = True
+        with patch.dict(os.environ, STING_CI='1'):
+            result = self.capture()
+        work = self.root / 'work' / self.record['id']
+        for name in ('emu', 'nemu.so', 'input.elf.zst'):
+            self.assertFalse((work / name).exists())
+        self.assertTrue((work / 'evidence.json').is_file())
+        self.assertTrue(Path(result['waveform']['path']).is_file())
+        self.assertTrue(Path(result['attempts'][-1]['log_path']).is_file())
+        self.assertTrue(self.emu.is_file())
+        self.assertTrue((self.root / 'nemu.so').is_file())
+        self.assertTrue((self.root / 'corpus/case.elf.zst').is_file())
+
     def test_original_parameters_override_current_config_and_keep_no_diff(self):
         self.record['attempts'] = [dict(command=['emu', '-i', 'case.elf.zst', '--no-diff',
             '-s', '1', '--max-instr=4321', '--ram-size', '4096', '-C', '2500'])]

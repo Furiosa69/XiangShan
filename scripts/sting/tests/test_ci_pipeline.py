@@ -1191,6 +1191,7 @@ class CIPipelineTests(unittest.TestCase):
         self.assertIn("inputs.mode != 'targeted' && inputs.mode != 'nightly'", scheduler)
         self.assertNotIn('pull_request:', scheduler)
         self.assertIn("always() && needs.build.result == 'success'", workflow)
+        self.assertIn('ci release --root "$STING_RUN_DIR" --server "$STING_SERVER"', workflow)
         diagnose_job = workflow.split('\n  diagnose:', 1)[1].split('\n  report:', 1)[0]
         self.assertIn('id: sting', diagnose_job)
         self.assertIn('- *sting-warning', diagnose_job)
