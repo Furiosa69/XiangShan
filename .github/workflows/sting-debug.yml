@@ -347,11 +347,13 @@ jobs:
     steps:
       - *sting-framework
       - name: Replay failures and produce AI diagnosis
+        id: sting
         working-directory: ${{ steps.framework.outputs.path }}
         env:
           STING_RUN_DIR: ${{ needs.configure.outputs.run_dir }}
           STING_WORKER_RUN: ${{ needs.configure.outputs.worker_run }}
         run: python3 -u scripts/sting/debug.py ci diagnose --root "$STING_RUN_DIR" --ai-slots "$STING_AI_SLOTS" 2>&1 | python3 scripts/sting/debug.py ci log diagnose
+      - *sting-warning
 
   report:
     needs: [configure, readiness, build, test, diagnose]

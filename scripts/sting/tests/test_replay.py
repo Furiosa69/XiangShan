@@ -91,6 +91,25 @@ class ReplayTests(unittest.TestCase):
             os.environ.pop('GITHUB_JOB')
             self.assertFalse(regression.finalizing_live(self.config))
 
+    def test_final_job_retries_limited_capture_after_disk_recovers(self):
+        _, saved = self.saved_fixture()
+        self.config['queue']['live_diagnosis'] = 'node-a'
+        self.config['replay'].update(max_total_wave_mib=None, profiles=dict(verilator='fixture'))
+        saved.update(status='unavailable', waveform=None, attempts=[dict(status='wave_limit')])
+        regression.write_json(self.root / 'replay-checkpoint.json',
+                              dict(cases={self.record['id']: saved}, live_wave_bytes=1280 * 1024 ** 2))
+        with patch.dict(os.environ, STING_CI='1', GITHUB_JOB='diagnose'), \
+                patch.object(debug, 'load_profile', return_value=self.profile), \
+                patch.object(debug, 'failure_records', return_value=[(self.record, None)]), \
+                patch.object(regression, 'local_scratch', return_value=self.root), \
+                patch.object(regression.DiskBudget, 'capacity', side_effect=[0, 1]), \
+                patch.object(regression.STOP, 'wait') as wait, \
+                patch.object(regression, 'admit', return_value=dict(slots=[self.slot])):
+            results = debug.collect_local(self.root, self.config)
+        wait.assert_called_once()
+        self.assertEqual(results[self.record['id']]['status'], 'captured')
+        self.assertTrue(Path(results[self.record['id']]['waveform']['path']).is_file())
+
     def test_saved_no_diff_replay_does_not_require_nemu(self):
         _, evidence = self.saved_fixture()
         self.config['execution']['diff'] = False
@@ -453,6 +472,51 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(result['attempts'][1]['timeout_seconds'], 0.6)
         command = result['attempts'][1]['command']
         self.assertEqual(command[command.index('-b') + 1], '744')
+
+    def test_timeout_passes_replay_without_original_cycle_and_keeps_original_status(self):
+        self.write_emu('print("HIT GOOD TRAP")\n')
+        self.profile['emu_sha256'] = ai_adapter.digest(self.emu)
+        self.record.update(status='timeout', evidence='T: 0')
+        self.config['replay']['enabled'] = True
+        result = self.capture()
+        self.assertEqual(result['status'], 'replay_passed')
+        self.assertIsNone(result['waveform'])
+        self.assertEqual(len(result['attempts']), 1)
+        self.assertEqual(result['attempts'][0]['status'], 'pass')
+        self.assertEqual(self.record['status'], 'timeout')
+        with patch.object(debug, 'failure_records', return_value=[(self.record, Path('record'))]):
+            report = debug.export(self.root, [], [], self.config, regression.diagnosis_context,
+                                  replay_evidence={self.record['id']: result})
+        self.addCleanup(shutil.rmtree, report['root'])
+        case = Path(report['cases']) / 'case'
+        self.assertFalse((case / 'waveform-unavailable.md').exists())
+        self.assertIn('原测超时，重放通过', (case / 'analysis.md').read_text())
+        text, _ = debug.ci_tables(self.root, [self.record], 1, 0, 1)
+        self.assertIn('| 1 | 0 | 0 | 0 | 1 | ➖ | 0/1 | 0/1 |', text)
+        self.assertIn('原测超时，重放未复现 | ➖ | 重放通过 |', text)
+
+    def test_missing_anchor_preserves_unsuccessful_lightsss_log(self):
+        self.write_emu('print("no good trap")\n')
+        self.profile['emu_sha256'] = ai_adapter.digest(self.emu)
+        self.record.update(status='timeout', evidence='T: 0')
+        result = self.capture()
+        self.assertEqual(result['status'], 'unavailable')
+        self.assertIn('no original cycleCnt', result['error'])
+        self.assertEqual(result['attempts'][0]['status'], 'failed')
+        self.assertTrue(Path(result['attempts'][0]['log_path']).is_file())
+
+    def test_oversize_lightsss_discards_partial_file_and_retries_short_window(self):
+        self.write_emu('from pathlib import Path\nimport sys,time\nif "--enable-fork" in sys.argv:\n'
+                       '    Path("partial.vcd").write_bytes(b"x" * (3 * 1024 ** 2))\n'
+                       '    time.sleep(10)\n' + self.emu.read_text())
+        self.profile['emu_sha256'] = ai_adapter.digest(self.emu)
+        self.limits.update(max_wave_mib=1, max_case_disk_mib=8)
+        result = self.capture()
+        self.assertEqual(result['attempts'][0]['status'], 'wave_limit')
+        self.assertFalse((self.root / 'work' / self.record['id'] / 'attempt-0/partial.vcd').exists())
+        self.assertEqual(result['attempts'][1]['retry_reason'], 'wave_limit')
+        self.assertEqual(result['requested_cycle_window'], (744, 1100))
+        self.assertEqual(result['status'], 'captured')
 
     def test_timeout_is_exactly_original_runtime_times_ten(self):
         for elapsed in [0.02, 10, 500, 2000]:

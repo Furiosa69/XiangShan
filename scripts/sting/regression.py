@@ -2163,26 +2163,19 @@ def model_failure(item):
     return (item.get('evidence_bundle') or {}).get('status') in ('request_failed', 'invalid_ai_output')
 
 
-def case_group(record, source, replay, config, checks=None):
-    # The worker's embedded self-check takes precedence over a saved cross-check.
-    check = record.get('no_diff')
-    if check is None and checks:
-        check = checks.get(record['id'])
+def diagnosis_warning(item):
+    # Keep malformed bundles, mismatched identities and adapter crashes fatal.
+    return model_failure(item) or (item.get('evidence_bundle') or {}).get('status') == 'evidence_incomplete'
+
+
+def case_group(record, source, replay, check):
     execution = diagnosis_context(record)
     if check is not None:
         execution['no_diff'] = check
-    group = dict(fingerprint=(record.get('fingerprint') or 'case') + '-' + record['id'],
-                 category=classify(record['status'], record.get('evidence', '')),
-                 members=[record['id']], representative=str(source),
-                 evidence=record.get('evidence', ''), execution=execution, replay=replay, scope='case')
-    if os.environ.get('STING_CI') or config.get('queue', {}).get('live_diagnosis') or check is not None:
-        outcome = self_check_status(record, check)
-        if not config['execution'].get('diff', True):
-            # A targeted --no-diff run is itself the self-check.
-            outcome = 'failed' if record['status'] == 'failed' and not execution_error(record) else None
-        if outcome != 'failed':
-            group['ai_skip_reason'] = 'diff_only' if outcome == 'pass' else 'unconfirmed'
-    return group
+    return dict(fingerprint=(record.get('fingerprint') or 'case') + '-' + record['id'],
+                category=classify(record['status'], record.get('evidence', '')),
+                members=[record['id']], representative=str(source),
+                evidence=record.get('evidence', ''), execution=execution, replay=replay, scope='case')
 
 
 def diagnose(directory, ai_config=None, source_references=(), allow_incomplete=False, replay_config=None,
@@ -2221,15 +2214,9 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
                 atomic_json(directory / 'no-diff.json', checks)
     replay_evidence = (debug.collect_saved(directory, config) if reuse_replay
                        else debug.collect(directory, config, replay_slots=replay_slots))
-    managed = bool(os.environ.get('STING_CI'))
-    if (managed or checks or config.get('queue', {}).get('live_diagnosis') or
-            debug.replay_settings(config)['enabled'] or config.get('simulation', {}).get('build_profile')):
-        groups = [case_group(record, source, replay_evidence.get(record['id']), config, checks)
+    if checks or debug.replay_settings(config)['enabled'] or config.get('simulation', {}).get('build_profile'):
+        groups = [case_group(record, source, replay_evidence.get(record['id']), checks.get(record['id']))
                   for record, source in debug.failure_records(directory)]
-    ai_groups = [group for group in groups if not group.get('ai_skip_reason')]
-    skipped = len(groups) - len(ai_groups)
-    if skipped:
-        print(f'[AI] 跳过 {skipped} 例，需分析的自检失败用例 {len(ai_groups)}。', flush=True)
     result = []
 
     def analyze(on_result):
@@ -2243,8 +2230,7 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
                     pending.result()
                 pending = writer.submit(on_result, item)
 
-            if ai_groups:
-                result.extend(analyze_groups(directory, config, ai_groups, source_references, ai_slots, publish))
+            result.extend(analyze_groups(directory, config, groups, source_references, ai_slots, publish))
             report_progress(directory, 'exporting', '正在核对逐例报告并验证可执行的修复候选。')
             if pending is not None:
                 pending.result()
@@ -2256,18 +2242,22 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
         history = directory / 'history'
         history.mkdir(exist_ok=True)
         shutil.copy2(report_path, history / f'{report_path.stem}-{time.time_ns()}.json')
-    summary = dict(total=len(result), skipped=skipped,
-                   generated=sum(bool(item.get('diagnosis')) and 'error' not in item for item in result),
+    summary = dict(total=len(result), generated=sum(bool(item.get('diagnosis')) and 'error' not in item
+                                                  for item in result),
                    processing_failed=sum('error' in item for item in result),
                    model_failed=sum(model_failure(item) for item in result),
+                   evidence_incomplete=sum((item.get('evidence_bundle') or {}).get('status') == 'evidence_incomplete'
+                                           for item in result),
+                   waveform_unavailable=delivered.get('waveform_unavailable', 0),
                    request_failed=sum((item.get('evidence_bundle') or {}).get('status') == 'request_failed'
                                       for item in result))
     write_json(report_path, dict(status='pending_human_review', enabled=config['ai']['enabled'],
                                 mode='partial' if allow_incomplete else 'complete', snapshot=snapshot,
                                 groups=result, delivery=delivered, replay=replay_evidence, summary=summary))
-    print(f'诊断报告 {report_path}，AI 分析 {len(result)} 组，跳过 {skipped} 例', flush=True)
+    print(f'AI 诊断报告：{report_path}；失败分组：{len(result)}', flush=True)
+    managed = bool(os.environ.get('STING_CI'))
     delivery_required = debug.replay_settings(config)['enabled'] or config.get('simulation', {}).get('build_profile')
-    failed = STOP.is_set() or any('error' in item and not (managed and model_failure(item)) for item in result)
+    failed = STOP.is_set() or any('error' in item and not (managed and diagnosis_warning(item)) for item in result)
     if managed:
         failed |= any(execution_error(check) for check in checks.values())
         if delivery_required and not delivered['complete']:
@@ -2277,14 +2267,18 @@ def diagnose_snapshot(directory, ai_config, source_references, allow_incomplete,
                 worker, missing = debug.worker_result(directory)
                 delivered_ok = delivered_ok or (worker == 'success' and bool(missing))
             failed |= not delivered_ok
-    warning = managed and not failed and summary['model_failed']
+    warning = managed and not failed and (summary['processing_failed'] or summary['waveform_unavailable'])
     review_pending = bool(not failed and delivery_required and not delivered['complete'])
     if failed:
         phase = 'interrupted' if STOP.is_set() else 'incomplete'
         message = '存在中断、处理错误或证据缺失。'
     elif warning:
-        phase = 'incomplete'
-        message = f"AI 分析失败 {summary['model_failed']}/{summary['total']} 组，已保留证据，可续诊。CI 继续执行。"
+        phase = 'warning'
+        message = (f"AI 分析未完成 {summary['processing_failed']}/{summary['total']} 组，"
+                   f"其中必要取证未完成 {summary['evidence_incomplete']} 组。"
+                   f"未采到波形 {summary['waveform_unavailable']} 例。已保留报告和可用证据，CI 继续执行。")
+        if os.environ.get('GITHUB_JOB') == 'diagnose' and os.environ.get('GITHUB_OUTPUT'):
+            debug.ci_output('sting_warning', message)
     elif review_pending:
         phase = 'review_pending'
         message = '报告已生成；交付或因果关联仍待补充/复核，不等于接口失败。'
@@ -3252,7 +3246,7 @@ def auto_diagnose(queue, hostname, replay_slots=0, ai_slots=DEFAULT_AI_SLOTS):
             atomic_json(state_path, dict(status='running', hostname=hostname, time=time.time()))
             partial = not status['complete']
             reason = '失败阈值已触发且在途测试已结束' if partial else '全局队列已结束'
-            print(f'{hostname}: {reason}，进入诊断；开启波形时先重放采波形，再按自检结果分配 AI 分析。', flush=True)
+            print(f'{hostname}: {reason}，进入诊断；开启波形时先重放采波形，再调用 AI。', flush=True)
             result = diagnose(queue.directory, allow_incomplete=partial, replay_slots=replay_slots, ai_slots=ai_slots)
             incomplete = False
             report_path = queue.directory / ('diagnosis.partial.json' if partial else 'diagnosis.json')
@@ -3416,6 +3410,7 @@ DIAGNOSIS_PHASES = {
     'exporting': '生成报告',
     'completed': '诊断完成',
     'review_pending': '待人工复核',
+    'warning': '已生成报告，诊断有警告',
     'incomplete': '诊断未完成',
     'interrupted': '诊断已中断',
 }

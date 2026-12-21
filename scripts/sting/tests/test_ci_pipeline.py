@@ -224,6 +224,7 @@ class CIPipelineTests(unittest.TestCase):
         self.assertEqual((config['execution']['slots'], config['replay']['slots']), (0, 0))
         self.assertTrue(all('slots' not in host for host in config['servers']))
         self.assertEqual(config['replay']['max_cases'], 10)
+        self.assertIsNone(debug.replay_settings(config)['max_total_wave_mib'])
         self.assertEqual(config['servers'], self.settings['servers'])
 
     def test_only_gsim_tests_get_a_lighter_reservation(self):
@@ -610,6 +611,29 @@ class CIPipelineTests(unittest.TestCase):
                 debug.preserve_waves(self.root)
         self.assertTrue(wave.is_symlink())
 
+    def test_replay_passed_only_changes_waveform_coverage(self):
+        records = [dict(id=str(i), path=f'{i}.elf', status=status) for i, status in
+                   enumerate(('timeout', 'timeout', 'failed', 'failed'))]
+        for record, wave in zip(records, ('replay_passed', 'replay_passed', 'captured', 'unavailable')):
+            case = self.root / 'failures' / record['id']
+            case.mkdir(parents=True)
+            facts = dict(run=self.root.name, execution=record, waveform_status=wave)
+            regression.write_json(case / 'evidence.json', dict(case_facts=facts))
+        text, _ = debug.ci_tables(self.root, records, 1000, 996, 4)
+        self.assertIn('| 1000 | 996 | 0 | 0 | 4 | 1/2 | 0/4 | 0/4 |', text)
+        self.assertEqual(text.count('原测超时，重放未复现 | ➖ | 重放通过 |'), 2)
+        self.assertIn('重放通过 2 例', text)
+
+    def test_public_summary_only_uses_safe_ai_failure_categories(self):
+        for reason, label in [('quota_exhausted', '额度或余额不足'), ('rate_limited', '速率受限'),
+                              ('concurrency_limit', '并发受限'), ('private text', '限流原因未明确')]:
+            facts = dict(waveform_status='captured', adapter_status='request_failed',
+                         request_failure=dict(http_status=429, reason=reason, message='private'))
+            detail = debug.ci_case_detail(self.root / 'evidence.json', facts)
+            self.assertIn('HTTP 429', detail['ai_error'])
+            self.assertIn(label, detail['ai_error'])
+            self.assertNotIn('private', str(detail))
+
     def test_summary_classification_and_fix_are_independent(self):
         records = []
         for index, (hint, repair) in enumerate([
@@ -632,23 +656,23 @@ class CIPipelineTests(unittest.TestCase):
         with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
             self.assertEqual(debug.count_summary(self.root, 'success', batch=batch), 'issues')
         text = summary.read_text()
-        self.assertIn('| 100 | 95 | 1 | 2 | 2 | 5/5 | 2/2 | 1/2 |', text)
+        self.assertIn('| 100 | 95 | 1 | 2 | 2 | 5/5 | 5/5 | 1/5 |', text)
         overall = text.partition('### 2. Failure Details')[0]
         for removed in ('RTL 错误', '疑似 STING', 'NEMU 问题', '环境错误'):
             self.assertNotIn(removed, overall)
         self.assertIn('仅 Diff 失败', overall)
         self.assertIn('FAIL（自检失败）', overall)
-        self.assertIn('| 0000000 | 疑似 STING |  | ✅ | ✅ | ➖ | ➖ | ➖ |', text)
+        self.assertIn('| 0000000 | 疑似 STING | 清除当前代码页 PTE 的 U 位后疑似缺少翻译同步 | ✅ | ✅ | ✅ | ➖ | ➖ |', text)
         self.assertIn('| 0000001 | 疑似 RTL 错误 | 运算结果差异 | ❌ | ✅ | ✅ | ✅ | ✅ |', text)
         self.assertIn('| 0000002 | NEMU 问题 | 参考模型或配置差异 | ❌ | ✅ | ✅ | ❌ | ➖ |', text)
-        self.assertIn('| 0000003 | 待确认 | 原因待确认 | ➖ | ✅ | ➖ | ➖ | ➖ |', text)
-        self.assertIn('| 0000004 | 待确认 | 原因待确认 | ➖ | ✅ | ➖ | ➖ | ➖ |', text)
+        self.assertIn('| 0000003 | 待确认 | 原因待确认 | ➖ | ✅ | ✅ | ✅ | ❌ |', text)
+        self.assertIn('| 0000004 | 环境错误 | 运行资源或依赖异常 | ➖ | ✅ | ✅ | ✅ | ➖ |', text)
         self.assertNotIn('private', text)
 
     def test_summary_handles_missing_and_failed_diagnoses_without_disclosure(self):
         records = []
         for index, status in enumerate(['invalid_ai_output', 'request_failed', 'pending_human_review', None]):
-            record = dict(id=str(index), path='private/name|secret.elf', status='failed', no_diff=dict(status='failed'),
+            record = dict(id=str(index), path='private/name|secret.elf', status='failed',
                           evidence='scause different at pc = 0x1, right = 0x000c, wrong = 0x2')
             records.append(record)
             case = self.root / 'failures' / str(index)
@@ -666,7 +690,7 @@ class CIPipelineTests(unittest.TestCase):
         text = summary.read_text()
         self.assertIn('AI analysis failed 2', text)
         self.assertEqual(outputs.read_text().strip(), 'sting_warning=Issues Found · Non-PASS 4 · AI analysis failed 2')
-        self.assertIn('| 4 | 0 | 0 | 4 | 0 | 0/4 | 1/4 | 0/4 |', text)
+        self.assertIn('| 4 | 0 | 0 | 0 | 4 | 0/4 | 1/4 | 0/4 |', text)
         self.assertIn('取指页故障差异，AI 输出格式异常', text)
         self.assertIn('取指页故障差异，AI 接口响应异常', text)
         self.assertEqual(text.count('| case-'), 4)
@@ -674,7 +698,7 @@ class CIPipelineTests(unittest.TestCase):
             self.assertNotIn(private, text)
 
     def test_summary_matches_run_and_disambiguates_duplicate_ids(self):
-        records = [dict(id=str(i), path=f'{i}/001.elf', status='failed', no_diff=dict(status='failed')) for i in range(2)]
+        records = [dict(id=str(i), path=f'{i}/001.elf', status='failed') for i in range(2)]
         case = self.root / 'failures/001'
         case.mkdir(parents=True)
         facts = dict(run='other-run', execution=records[0], analysis_scope='case',
@@ -688,7 +712,7 @@ class CIPipelineTests(unittest.TestCase):
         facts.update(run=self.root.name, classification_confirmed=False)
         regression.write_json(case / 'evidence.json', dict(case_facts=facts))
         text, _ = debug.ci_tables(self.root, records, 2, 0, 2)
-        self.assertIn('| 2 | 0 | 0 | 2 | 0 | 1/2 | 1/2 | 0/2 |', text)
+        self.assertIn('| 2 | 0 | 0 | 0 | 2 | 1/2 | 1/2 | 0/2 |', text)
         self.assertIn('PTE 的 V 位', text)
 
     def test_self_checks_count_without_ai_and_ignore_unrelated_or_incomplete_results(self):
@@ -706,8 +730,8 @@ class CIPipelineTests(unittest.TestCase):
                   '7': dict(status='failed', log_excerpt=None), 'other': dict(status='pass')}
         regression.write_json(state / 'no-diff.json', checks)
         text, _ = debug.ci_tables(self.root, records, 10, 2, 8)
-        self.assertIn('| 10 | 2 | 1 | 1 | 6 | 0/8 | 0/1 | 0/1 |', text)
-        self.assertIn('| 0 | 疑似 STING |  | ✅ |', text)
+        self.assertIn('| 10 | 2 | 1 | 1 | 6 | 0/8 | 0/8 | 0/8 |', text)
+        self.assertIn('| 0 | 疑似 STING | 原因待确认 | ✅ |', text)
         self.assertIn('| 1 | 待确认 | 原因待确认 | ❌ |', text)
         (state / 'no-diff.json').write_text('{')
         text, _ = debug.ci_tables(self.root, records, 10, 2, 8)
@@ -877,70 +901,12 @@ class CIPipelineTests(unittest.TestCase):
             with patch.object(regression, 'crosscheck_failures', return_value={'case': dict(status='unavailable')}):
                 self.assertEqual(regression.diagnose(self.root), 1)
 
-    def test_only_confirmed_self_check_failures_enter_ci_analysis(self):
-        config = dict(ai=dict(enabled=True), execution=dict(crosscheck_diff=True), dut={},
-                      paths=dict(scratch=str(self.root)), resources=dict(minimum_disk_free_gib=0),
-                      simulation=dict(build_profile='profile'))
-        worker = self.root / 'worker'
-        worker.mkdir()
-        checks = [dict(status='pass'), dict(status='failed'), dict(status='timeout'), None,
-                  dict(status='failed', seed=99), dict(status='failed', returncode=127)]
-        records = [dict(id=str(i), path=f'{i}.elf', status='failed', no_diff=check, seed=42)
-                   for i, check in enumerate(checks)]
-        records.append(dict(id='6', path='6.elf', status='failed'))
-        (worker / 'records.jsonl').write_text('\n'.join(map(json.dumps, records)))
-        saved = {'0': dict(status='failed'), '6': dict(status='failed')}
-        regression.write_json(self.root / 'no-diff.json', saved)
-        def analyze(group, label):
-            return dict(regression.new_item(group), error='mock failure', evidence_bundle=dict(status='request_failed'))
-
-        with patch.dict(os.environ, STING_CI='1'), patch.object(regression, 'local_scratch', return_value=self.root), \
-                patch.object(regression, 'diagnosis_groups', return_value=(config, [])), \
-                patch.object(debug, 'collect_saved', return_value={}), patch.object(regression, 'case_analyzer') as adapter:
-            adapter.return_value.side_effect = analyze
-            self.assertEqual(regression.diagnose(self.root, reuse_replay=True), 0)
-            self.assertCountEqual([c.args[1] for c in adapter.return_value.call_args_list], ['1.elf', '6.elf'])
-            report = regression.load(self.root / 'diagnosis.json')
-            self.assertEqual(report['summary']['skipped'], 5)
-            self.assertEqual(report['summary']['model_failed'], 2)
-            self.assertEqual(report['delivery']['nonpass_count'], 7)
-            config['execution']['diff'] = False
-            record = dict(id='7', path='7.elf', status='failed')
-            self.assertNotIn('ai_skip_reason', regression.case_group(record, None, None, config))
-            timeout = regression.case_group(dict(record, status='timeout'), None, None, config)
-            self.assertEqual(timeout['ai_skip_reason'], 'unconfirmed')
-
-    def test_ci_diff_only_archives_without_ai_or_repair(self):
-        config = dict(ai=dict(enabled=True), execution={}, dut={}, paths=dict(scratch=str(self.root)),
-                      resources=dict(minimum_disk_free_gib=0), simulation=dict(build_profile='profile'))
-        worker = self.root / 'worker'
-        worker.mkdir()
-        record = dict(id='0', path='0.elf', status='failed', no_diff=dict(status='pass'))
-        (worker / 'records.jsonl').write_text(json.dumps(record))
-        with patch.dict(os.environ, STING_CI='1'), patch.object(regression, 'local_scratch', return_value=self.root), \
-                patch.object(regression, 'diagnosis_groups', return_value=(config, [])), \
-                patch.object(debug, 'collect', return_value={}), patch.object(debug, 'verify_repair') as repair, \
-                patch.object(regression, 'analyze_groups') as analyze:
-            self.assertEqual(regression.diagnose(self.root), 0)
-            analyze.assert_not_called()
-            repair.assert_not_called()
-        report = regression.load(self.root / 'diagnosis.json')
-        self.assertEqual(report['summary']['total'], 0)
-        self.assertEqual(report['summary']['skipped'], 1)
-        self.assertTrue(report['delivery']['ci_delivery_complete'])
-        self.assertIn('已跳过', (self.root / 'README.md').read_text())
-        self.assertIn('疑似 STING', (self.root / 'failures/0/analysis.md').read_text())
-        text, errors = debug.ci_tables(self.root, [record], 1, 0, 1)
-        self.assertEqual(errors, 0)
-        self.assertIn('| 1 | 0 | 1 | 0 | 0 | 0/1 | ➖ | ➖ |', text)
-        self.assertIn('| 0 | 疑似 STING |  | ✅ | ➖ | ➖ | ➖ | ➖ |', text)
-
     def test_ci_model_errors_keep_evidence_and_allow_continuation(self):
         config = dict(ai=dict(enabled=True), execution={}, dut={}, paths=dict(scratch=str(self.root)),
                       resources=dict(minimum_disk_free_gib=0), simulation=dict(build_profile='profile'))
         worker = self.root / 'worker'
         worker.mkdir()
-        records = [dict(id=str(i), path=f'{i}.elf', status='failed', no_diff=dict(status='failed')) for i in range(2)]
+        records = [dict(id=str(i), path=f'{i}.elf', status='failed') for i in range(2)]
         (worker / 'records.jsonl').write_text('\n'.join(map(json.dumps, records)))
         statuses = ['request_failed', 'invalid_ai_output']
 
@@ -963,7 +929,7 @@ class CIPipelineTests(unittest.TestCase):
             self.assertEqual(report['summary']['model_failed'], 2)
             self.assertFalse(report['delivery']['execution_complete'])
             self.assertTrue(report['delivery']['ci_delivery_complete'])
-            self.assertEqual(regression.load(self.root / 'diagnosis-progress.json')['phase'], 'incomplete')
+            self.assertEqual(regression.load(self.root / 'diagnosis-progress.json')['phase'], 'warning')
             for i, status in enumerate(statuses):
                 facts = regression.load(self.root / f'failures/{i}/evidence.json')['case_facts']
                 self.assertEqual(facts['adapter_status'], status)
@@ -974,10 +940,47 @@ class CIPipelineTests(unittest.TestCase):
                 stop.is_set.return_value = True
                 self.assertEqual(regression.diagnose(self.root), 1)
             statuses[1] = 'evidence_incomplete'
-            self.assertEqual(regression.diagnose(self.root), 1)
-            statuses[1] = 'invalid_ai_output'
             config['replay'] = dict(enabled=True)
-            self.assertEqual(regression.diagnose(self.root), 1)  # Both required waves are missing.
+            output = self.root / 'outputs'
+            with patch.dict(os.environ, GITHUB_JOB='diagnose', GITHUB_OUTPUT=str(output)):
+                self.assertEqual(regression.diagnose(self.root), 0)
+            summary = regression.load(self.root / 'diagnosis.json')['summary']
+            self.assertEqual(summary['evidence_incomplete'], 1)
+            self.assertEqual(summary['waveform_unavailable'], 2)
+            self.assertIn('sting_warning=AI 分析未完成 2/2', output.read_text())
+            self.assertIn('未采到波形 2 例', output.read_text())
+            self.assertIn('AI 必要取证未完成', debug.ci_tables(self.root, records, 2, 0, 2)[0])
+            statuses[1] = 'invalid_ai_output'
+            self.assertEqual(regression.diagnose(self.root), 0)
+            statuses[1] = 'unknown_failure'
+            self.assertEqual(regression.diagnose(self.root), 1)
+
+    def test_wave_unavailable_warns_but_invalid_delivery_still_fails(self):
+        config = dict(ai=dict(enabled=True), execution={}, dut={}, paths=dict(scratch=str(self.root)),
+                      resources=dict(minimum_disk_free_gib=0), replay=dict(enabled=True))
+        worker = self.root / 'worker'
+        worker.mkdir()
+        record = dict(id='a', path='1.elf', status='failed')
+        (worker / 'records.jsonl').write_text(json.dumps(record))
+        analysis = ai_adapter.unavailable_report('test', 'test')
+        def analyze(directory, config, groups, refs, slots, publish):
+            item = dict(groups[0], diagnosis=analysis, evidence_assessment=dict(matched_source_inspected=True))
+            publish(item)
+            return [item]
+
+        with patch.dict(os.environ, STING_CI='1', GITHUB_JOB='diagnose', GITHUB_OUTPUT=str(self.root / 'output')), \
+                patch.object(regression, 'diagnosis_groups', return_value=(config, [])), \
+                patch.object(regression, 'analyze_groups', side_effect=analyze), \
+                patch.object(regression, 'local_scratch', return_value=self.root), \
+                patch.object(debug, 'collect', return_value={'a': dict(status='unavailable')}) as collect:
+            self.assertEqual(regression.diagnose(self.root), 0)
+            self.assertIn('未采到波形 1 例', (self.root / 'output').read_text())
+            self.assertFalse(regression.load(self.root / 'diagnosis.json')['delivery']['complete'])
+            collect.return_value = {'a': dict(status='captured', waveform=dict(path='missing', case_id='wrong'))}
+            self.assertEqual(regression.diagnose(self.root), 1)
+            with patch.object(debug, 'publish_case', side_effect=OSError('disk full')):
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    regression.diagnose(self.root)
 
     def test_batch_findings_continue_but_execution_and_delivery_failures_stop_dispatch(self):
         env = dict(STING_CI='1', STING_BATCH_ROOT='full-1', STING_BATCH_INDEX='1',
@@ -1188,6 +1191,9 @@ class CIPipelineTests(unittest.TestCase):
         self.assertIn("inputs.mode != 'targeted' && inputs.mode != 'nightly'", scheduler)
         self.assertNotIn('pull_request:', scheduler)
         self.assertIn("always() && needs.build.result == 'success'", workflow)
+        diagnose_job = workflow.split('\n  diagnose:', 1)[1].split('\n  report:', 1)[0]
+        self.assertIn('id: sting', diagnose_job)
+        self.assertIn('- *sting-warning', diagnose_job)
         self.assertIn("always() && needs.configure.result == 'success'", workflow)
         self.assertIn('fail-fast: false', workflow)
         self.assertNotIn('pull_request:', workflow)

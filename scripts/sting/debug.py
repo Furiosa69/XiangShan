@@ -672,13 +672,25 @@ def replay_settings(config):
                   max_total_wave_mib=16384, max_case_disk_mib=16384, memory_gib=256, fork_interval_seconds=60,
                   window_before_cycles=100000, window_after_cycles=10000)
     for key, maximum in limits.items():
-        if key == 'total_timeout_seconds' and result[key] is None:
+        if key in ('total_timeout_seconds', 'max_total_wave_mib') and result[key] is None:
             continue
         if type(result[key]) is not int or not 1 <= result[key] <= maximum:
             raise ValueError(f'invalid replay.{key}: expected 1..{maximum}')
     if not isinstance(result['profiles'], dict) or any(key not in ['verilator', 'gsim'] for key in result['profiles']):
         raise ValueError('replay profiles must be keyed by backend')
     return result
+
+
+def waveform_budget(limits):
+    total = limits['max_total_wave_mib']
+    return math.inf if total is None else total * 1024 ** 2
+
+
+def waveform_allowance(limits, remaining, slots):
+    # DiskBudget already reserved space for the entire per-case workspace.
+    # Only split the remaining bytes when the caller sets an aggregate cap.
+    per_case = limits['max_wave_mib'] * limits['max_attempts'] * 1024 ** 2
+    return per_case if math.isinf(remaining) else min(per_case, remaining // slots)
 
 
 def tracked_sources(root):
@@ -1033,7 +1045,7 @@ def replay_command(profile, config, record, directory, slot, mode, limits, file_
     return result
 
 
-def wait_for_admission(config, directory, deadline, requested=1):
+def wait_for_admission(config, directory, deadline, requested=1, *, disk=None, case_bytes=None):
     admission_deadline = time.monotonic() + config['resources'].get('admission_timeout_seconds', 300)
     deadline = min(deadline, admission_deadline) if deadline is not None else admission_deadline
     next_message = 0
@@ -1041,7 +1053,10 @@ def wait_for_admission(config, directory, deadline, requested=1):
         if regression.STOP.is_set():
             raise RuntimeError('replay resource admission interrupted')
         try:
-            return regression.admit(config, active=(), requested=requested)
+            count = requested if disk is None else min(requested, disk.capacity(case_bytes))
+            if not count:
+                raise regression.DiskBusy('disk guard: insufficient local scratch space for replay')
+            return regression.admit(config, active=(), requested=count)
         except RuntimeError as error:
             regression.write_json(directory / 'admission-wait.json', dict(time=time.time(), error=str(error)))
             remaining = deadline - time.monotonic()
@@ -1049,7 +1064,7 @@ def wait_for_admission(config, directory, deadline, requested=1):
                 print(f'[重放等待] {directory.parent.name}：{error}；'
                       f'本次资源等待剩余 {max(0, remaining):.0f} 秒。', flush=True)
                 next_message = time.monotonic() + 30
-            if remaining <= 0 or 'insufficient local disk' in str(error):
+            if remaining <= 0 or (disk is None and 'insufficient local disk' in str(error)):
                 raise RuntimeError('replay resource admission unavailable: ' + str(error)) from error
             regression.STOP.wait(min(5, remaining))
 
@@ -1172,10 +1187,13 @@ def capture(record, config, artifacts, profile, root, limits, deadline, remainin
         if regression.STOP.is_set() or (deadline is not None and time.monotonic() >= deadline):
             break
         retry_reason = None
+        if mode == 'window' and cycle_anchor(record)[0] is None:
+            evidence['error'] = 'no original cycleCnt or Guest cycle spent; cannot infer a cycle window from instruction count'
+            break
         if gsim and attempts:
             previous = attempts[-1]
             before = limits['window_before_cycles']
-            if previous['status'] in ('timeout', 'wave_limit') or (
+            if previous['status'] in ('timeout', 'wave_limit', 'wave_work_limit') or (
                     previous['status'] == 'failed' and previous['same_difference'] and previous.get('waveform_error')):
                 retry_reason = previous.get('waveform_error') or previous['status']
                 before = min(256, max(1, before // 2))
@@ -1189,9 +1207,10 @@ def capture(record, config, artifacts, profile, root, limits, deadline, remainin
                 break
             limits = revised
             print(f'[重放] GSIM 调整窗口至 cycleCnt 前 {before} 周期，原因 {retry_reason}', flush=True)
-        elif mode == 'window' and attempts and attempts[-1]['status'] == 'timeout':
+        elif mode == 'window' and attempts and attempts[-1]['status'] in ('timeout', 'wave_limit', 'wave_work_limit'):
+            retry_reason = attempts[-1]['status']
             limits = dict(limits, window_before_cycles=min(256, limits['window_before_cycles']))
-            print(f'[重放] LightSSS 超时，回退窗口从 cycleCnt 前 {limits["window_before_cycles"]} 周期开始；'
+            print(f'[重放] LightSSS {retry_reason}，回退窗口从 cycleCnt 前 {limits["window_before_cycles"]} 周期开始；'
                   '可能不覆盖更早的生产者。', flush=True)
         existing_bytes = sum(path.stat().st_size for path in directory.rglob('*')
                              if path.is_file() and path.suffix in ['.fst', '.vcd'])
@@ -1271,6 +1290,10 @@ def capture(record, config, artifacts, profile, root, limits, deadline, remainin
         attempts.append(item)
         if result['status'] == 'interrupted':
             break
+        if record['status'] == 'timeout' and result['status'] == 'pass':
+            # execute() already requires exit code 0 and HIT GOOD TRAP.
+            evidence.update(status='replay_passed', capture_mode=mode)
+            break
         candidates = list(attempt_dir.rglob('*.' + profile['format']))
         if (result['status'] == 'failed' and result['returncode'] in [1, 134] and same and len(candidates) == 1
                 and 0 < candidates[0].stat().st_size < min(wave_limit, remaining_bytes - existing_bytes)):
@@ -1312,12 +1335,19 @@ def capture(record, config, artifacts, profile, root, limits, deadline, remainin
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
                 item['waveform_error'] = str(error)
         else:
-            item['waveform_error'] = ('case workspace limit reached (including FST sidecars/anonymous files)' if
+            item['waveform_error'] = (f'waveform size limit reached ({wave_limit} bytes)' if
+                result['status'] == 'wave_limit' else
+                'case workspace limit reached (including FST sidecars/anonymous files)' if
                 result['status'] == 'wave_work_limit' else
                 f'replay execution timeout after {result["elapsed_seconds"]:.1f}s '
                 f'(limit {effective_timeout:.1f}s); terminated before verified failure/wave delivery' if
                 result['status'] == 'timeout' else
                 'same difference not reproduced, abnormal exit, limit reached, or no unique wave')
+        if result['status'] in ('wave_limit', 'wave_work_limit', 'disk_limit'):
+            # The writer was killed. Never charge a truncated file to the retry.
+            for path in candidates:
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
         if result['status'] == 'disk_limit':
             break
     evidence['monitoring_warnings'] = sorted(monitoring_warnings)
@@ -1407,12 +1437,12 @@ def replay_runtime(config, profile, limits):
 
 def admit_replays(config, profile, limits, disk, case_bytes, active, remaining, work, deadline):
     runtime = replay_runtime(config, profile, limits)
+    if not active:
+        return wait_for_admission(runtime, work, deadline, requested=remaining, disk=disk, case_bytes=case_bytes)
     requested = min(remaining, disk.capacity(case_bytes))
     if not requested:
-        raise RuntimeError('disk guard: insufficient local scratch space for replay')
-    if active:
-        return regression.admit(runtime, active=active, requested=requested)
-    return wait_for_admission(runtime, work, deadline, requested=requested)
+        raise regression.DiskBusy('disk guard: insufficient local scratch space for replay')
+    return regression.admit(runtime, active=active, requested=requested)
 
 
 def exhausted_replay(record, profile, reason):
@@ -1461,8 +1491,13 @@ def collect_local(directory, config, replay_slots=0):
                 saved.get('source_manifest_sha256') != profile['source_manifest_sha256']):
             continue
         if saved.get('status') != 'captured' or not isinstance(wave, dict):
-            if regression.finalizing_live(config) and saved.get('status') == 'unavailable' and not wave:
-                evidence[case_id] = saved  # Capture already exhausted its attempts in this run.
+            if regression.finalizing_live(config) and not wave:
+                last = (saved.get('attempts') or [{}])[-1]
+                if saved.get('status') == 'unavailable' and last.get('status') in (
+                        'wave_limit', 'wave_work_limit', 'disk_limit'):
+                    print(f'[重放重试] {record["path"]} 上次受 {last["status"]} 限制，重新申请资源。', flush=True)
+                elif saved.get('status') in ('unavailable', 'replay_passed'):
+                    evidence[case_id] = saved
             continue
         path = Path(wave.get('path', ''))
         try:
@@ -1486,7 +1521,7 @@ def collect_local(directory, config, replay_slots=0):
     case_bytes = limits['max_case_disk_mib'] * 1024 ** 2
     pending = {}
     reserved_bytes = 0
-    total_bytes = limits['max_total_wave_mib'] * 1024 ** 2
+    total_bytes = waveform_budget(limits)
     case_count = min(len(records), limits['max_cases'])
     workers = regression.worker_count(case_count, replay_slots)
 
@@ -1539,9 +1574,8 @@ def collect_local(directory, config, replay_slots=0):
                                 raise RuntimeError('replay resource admission interrupted')
                             available = list(reversed(snapshot['slots']))
                             admitted_backend = backend
-                        allowance = min(limits['max_wave_mib'] * limits['max_attempts'] * 1024 ** 2,
-                                        (total_bytes - consumed - reserved_bytes) //
-                                        min(len(available), case_count - index))
+                        allowance = waveform_allowance(limits, total_bytes - consumed - reserved_bytes,
+                                                       min(len(available), case_count - index))
                         if allowance <= 0:
                             raise RuntimeError('total waveform budget exhausted')
                         slot = available.pop()
@@ -1581,7 +1615,7 @@ def collect_local(directory, config, replay_slots=0):
                         evidence[record['id']]['error'] = str(error)[:1000]
                     case_directory = work / regression.name(record['id'])
                     outcome = evidence[record['id']]
-                    if outcome.get('status') == 'captured':
+                    if outcome.get('status') in ('captured', 'replay_passed'):
                         try:
                             evidence[record['id']] = checkpoint_case(case_directory, checkpoint_root, outcome)
                             checkpoint['cases'][record['id']] = evidence[record['id']]
@@ -1593,6 +1627,7 @@ def collect_local(directory, config, replay_slots=0):
                     outcome = evidence[record['id']]
                     print(f'[重放结果] {record["path"]}：' +
                           ('波形已采集。' if outcome.get('status') == 'captured' else
+                           '原测超时，重放通过。' if outcome.get('status') == 'replay_passed' else
                            '未采到波形：' + str(outcome.get('error') or '重放超时、未复现或达到采集限制')),
                           flush=True)
                 regression.report_progress(directory, 'waveform_replay',
@@ -1601,9 +1636,10 @@ def collect_local(directory, config, replay_slots=0):
                     work_dir=str(work))
     regression.write_json(work / 'index.json', dict(run=regression.output_directory(directory).name, cases=evidence,
                                                       waveform_bytes=consumed))
+    passed = sum(item.get('status') == 'replay_passed' for item in evidence.values())
     print(f'[重放完成] 已采集 {sum(item.get("status") == "captured" for item in evidence.values())}'
-          f'/{processed} 例波形，' + ('任务已中断，不启动新的 AI 请求。' if regression.STOP.is_set() else
-                                    '接下来核对自检结果和诊断记录。'), flush=True)
+          f'/{processed - passed} 例波形，原测超时后重放通过 {passed} 例，' + ('任务已中断，不启动新的 AI 请求。' if regression.STOP.is_set() else
+                                    '接下来进入 AI 分析。'), flush=True)
     return evidence
 
 
@@ -2444,16 +2480,20 @@ def candidate_observations(bundle):
                       '', '| tick | 阶段 | 观测 | 证据 |', '|---:|---|---|---|', *rows])
 
 
+def http_failure_label(failure):
+    # Provider text and arbitrary fields from saved reports must stay out of public summaries.
+    status = failure.get('http_status')
+    if type(status) is not int or not 100 <= status <= 599:
+        return None
+    if status != 429:
+        return f'AI 接口 HTTP {status}'
+    labels = {'quota_exhausted': '额度或余额不足', 'concurrency_limit': '并发受限',
+              'rate_limited': '请求或 Token 速率受限'}
+    reason = failure.get('reason')
+    return 'HTTP 429，' + labels.get(reason if isinstance(reason, str) else '', '限流原因未明确')
+
+
 def render_report(text, record, facts, assessment, available, logs_only, inspected, causal_complete, error):
-    if skip := facts.get('ai_skip_reason'):
-        reason = '仅 Diff 失败，疑似 STING' if skip == 'diff_only' else '没有有效的自检结论，待确认'
-        lines = [f'# {record["path"]}', '', f'{reason}。已跳过 AI 分析和修复。']
-        if check := facts.get('no_diff'):
-            lines.append(f'- 关闭差分复测 `--no-diff` 的结果为 `{check.get("status", "未知")}`。')
-            if check.get('log_path'):
-                lines.append(f'- 复测日志 `{check["log_path"]}`。')
-        lines.append(f'- 波形状态 `{facts["waveform_status"]}`，原测记录见 `evidence.json`。')
-        return '\n'.join(lines + reproduction_report(record, facts)) + '\n'
     text = ai_adapter.delivery_text(text)
     heading = '# ' + ai_adapter.SECTIONS[-1]
     body, notes = text.rsplit(heading, 1)
@@ -2476,6 +2516,7 @@ def render_report(text, record, facts, assessment, available, logs_only, inspect
     else:
         state = '已通过所要求的工具关联检查，仍需人工核验因果解释'
     wave = '未请求；只分析日志与匹配源码，不要求波形证据' if logs_only else (
+        '原测超时，重放通过（HIT GOOD TRAP），未复现超时，无对应故障波形' if facts.get('waveform_status') == 'replay_passed' else
         '本例 `waveform.' + facts['replay']['waveform']['format'] + '`' if available else
         '采集/交付未完成，见 `waveform-unavailable.md`')
     lines = [heading, '', '## 本例信息',
@@ -2514,9 +2555,12 @@ def render_report(text, record, facts, assessment, available, logs_only, inspect
                      invalid_response_encoding='接口响应编码无效', invalid_response='接口响应无效，详见 evidence.json',
                      case_deadline_exceeded='单例诊断总时限已到')
         reason = names.get(failure.get('kind'), '取证或模型处理未完成，原始详细记录见 evidence.json')
-        status = failure.get('http_status')
-        if type(status) is int and 100 <= status <= 599:
-            reason += f'（HTTP {status}）'
+        if failure.get('http_status') == 429:
+            reason = http_failure_label(failure)
+            if failure.get('retry_deferred'):
+                reason += '，服务端要求等待超过 300 秒，本轮停止重试'
+        elif type(failure.get('http_status')) is int and 100 <= failure['http_status'] <= 599:
+            reason += f'（HTTP {failure["http_status"]}）'
         lines += ['- 处理失败原因：' + reason + '。',
                   '- 请求耗时、重试及完整取证记录见 `evidence.json`；不在正文复制原始异常或响应正文。']
     lines += reproduction_report(record, facts)
@@ -2650,11 +2694,10 @@ def write_readme(directory, entries, complete, snapshot, secret, *, live_total=N
         mode = entry['facts']['replay'].get('capture_mode', '未采集') if entry['facts']['replay'] else '未采集'
         check = entry['facts'].get('no_diff', {}).get('status', '未执行')
         ai = '分析失败' if entry['facts'].get('adapter_error') else '已生成' if entry['diagnosis_generated'] else '未获得'
-        if entry['facts'].get('ai_skip_reason'):
-            ai = '已跳过'
         repair = entry['facts'].get('repair', {}).get('status', 'not_run')
+        wave = '重放通过' if entry['waveform_status'] == 'replay_passed' else entry['waveform_status']
         lines.append(f'| [{label}](failures/{name}/analysis.md) | {entry["status"]} | {check} | {mode} | '
-                     f'{entry["waveform_status"]} | {ai} | '
+                     f'{wave} | {ai} | '
                      f'{"交付齐全，待复核" if entry["complete"] else "源码已读，用例关联未闭合" if entry["evidence_inspected"] else "不完整"} | '
                      f'{repair} |')
     if snapshot.get('not_finished'):
@@ -2682,8 +2725,6 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
     directory = regression.state_directory(directory)
     public = regression.output_directory(directory)
     members = {member: group['fingerprint'] for group in groups for member in group['members']}
-    skipped = {member: group['ai_skip_reason'] for group in groups if group.get('ai_skip_reason')
-               for member in group['members']}
     checks = regression.load(directory / 'no-diff.json') if (directory / 'no-diff.json').is_file() else {}
     scratch = config.get('paths', {}).get('scratch')
     storage = (regression.local_scratch(scratch, config.get('resources', {}).get('minimum_disk_free_gib', 1))
@@ -2721,6 +2762,8 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         fingerprint = members.get(record['id'])
         evidence = (replay_evidence or {}).get(record['id'], {})
         wave = evidence.get('waveform')
+        replay_passed = (record['status'] == 'timeout' and evidence.get('status') == 'replay_passed'
+                         and evidence.get('case_id') == record['id'])
         wave_error = evidence.get('error') or (evidence.get('attempts', [{}]) or [{}])[-1].get(
             'waveform_error', 'No waveform acquired within configured replay budget.')
         available = False
@@ -2757,7 +2800,6 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
                 available = True
             except (OSError, ValueError, RuntimeError) as error:
                 wave_error = str(error)
-        skip = skipped.get(record['id'])
         text = diagnosis.get('diagnosis')
         assessment = diagnosis.get('evidence_assessment', {})
         if not assessment:
@@ -2771,20 +2813,18 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         causal_complete = (not assessment.get('causal_review_required') or
                            assessment.get('causal_chain_complete') is True)
         bundle = diagnosis.get('evidence_bundle')
-        if skip:
-            text = ''
-        elif not text:
+        if not text:
             text = ai_adapter.unavailable_report(
                 case_phenomenon(record),
                 '恢复 AI 诊断后利用本例已保存的日志、匹配源码及波形继续调查；未执行修复或验证。',
                 candidate_observations(bundle) if bundle and available else '',
                 request_failed=(bundle or {}).get('status') == 'request_failed')
-        if not skip:
-            text = ai_adapter.delivery_text(text)
+        text = ai_adapter.delivery_text(text)
         facts = dict(run=public.name, record_path=str(record_path), execution=context(record),
                      category_hint=record.get('category'), classification_confirmed=record.get('classification_confirmed') is True,
                      ai_generated=bool(config['ai'].get('enabled') and diagnosis.get('diagnosis') and 'error' not in diagnosis),
                      ci_hint=ci_hint(text), waveform_status='not_requested' if logs_only else
+                     'replay_passed' if replay_passed else
                      'captured' if available else 'unavailable',
                      input_sha256=record.get('input_sha256'), dut=config['dut'],
                      artifacts=artifacts, configured_simulation=config.get('simulation'),
@@ -2795,12 +2835,7 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
         execution = config.get('execution', {})
         facts['shared_case'] = str((public / 'failures' / target.name).absolute())
         facts['diff_enabled'] = execution.get('diff', True)
-        if skip:
-            facts.update(analysis_scope='skipped', ai_skip_reason=skip)
-        check = record.get('no_diff')
-        if check is None:
-            check = checks.get(record['id'])
-        if isinstance(check, dict):
+        if check := record.get('no_diff') or checks.get(record['id']):
             facts['no_diff'] = check
         facts['limits'] = dict(ram_bytes=execution.get('memory_bytes', '未知'),
                                instructions=execution.get('instr_cap', execution.get('max_instr', '未知')),
@@ -2834,29 +2869,29 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
             write_report()
 
         # Long isolated builds must not hold up publication of other AI results.
-        if skip:
-            facts['repair'] = dict(status='not_run', files={}, reason='已按自检结果跳过 AI 分析和修复')
-            write_report()
-        elif (analyze or preview is not None) and verify_fixes and '```sting-fix' in text and 'error' not in diagnosis:
+        if (analyze or preview is not None) and verify_fixes and '```sting-fix' in text and 'error' not in diagnosis:
             facts['repair'] = dict(status='pending', files={}, reason='等待核对修复候选，核验通过后将隔离编译并复测原例')
             pending_repairs.append((target, verify, facts))
             write_report()
         else:
             verify()
-        if not available and not logs_only:
+        if not available and not logs_only and not replay_passed:
             (target / 'waveform-unavailable.md').write_text(ai_adapter.redact(
                 '本例没有可交付的对应波形：' + wave_error + '\n需要同一输入哈希、seed、EMU/NEMU 身份'
                 '和明确后端/线程的有界复现；不能用其它用例的波形替代。\n', secret))
-        artifacts_ready = facts['reproduction']['status'] != 'incomplete' and (logs_only or available)
+        artifacts_ready = facts['reproduction']['status'] != 'incomplete' and (logs_only or available or replay_passed)
         case_analysis = diagnosis.get('scope') == 'case' and config['ai'].get('enabled', False)
-        analyzed = case_analysis and 'error' not in diagnosis and bool(diagnosis.get('diagnosis')) and inspected
-        execution_complete = artifacts_ready and (bool(skip) or analyzed)
-        ci_delivery_complete = execution_complete or (
-            artifacts_ready and case_analysis and regression.model_failure(diagnosis))
+        execution_complete = (artifacts_ready and case_analysis and 'error' not in diagnosis
+                              and bool(diagnosis.get('diagnosis')) and inspected)
+        # CI needs a published report, even if AI or waveform collection was inconclusive.
+        # A captured file that cannot be verified or delivered is still an infrastructure error.
+        ci_delivery_complete = (case_analysis and facts['reproduction']['status'] != 'incomplete'
+                                and (available or (not wave and evidence.get('status') != 'captured'))
+                                and (regression.diagnosis_warning(diagnosis) or
+                                     ('error' not in diagnosis and bool(diagnosis.get('diagnosis')))))
         return dict(id=record['id'], path=record['path'], status=record['status'],
                     directory=str(target), waveform_status=facts['waveform_status'],
-                    analysis_status='skipped' if skip else (
-                        'case_analysis' if diagnosis.get('scope') == 'case' else 'group_or_unavailable'),
+                    analysis_status='case_analysis' if diagnosis.get('scope') == 'case' else 'group_or_unavailable',
                     evidence_inspected=inspected,
                     causal_chain_complete=assessment.get('causal_chain_complete', False),
                     diagnosis_generated=bool(diagnosis.get('diagnosis')),
@@ -2921,6 +2956,7 @@ def export(directory, groups, diagnoses, config, context, snapshot=None, replay_
     ci_cases_complete = all(entry['ci_delivery_complete'] for entry in entries)
     return dict(root=str(root), index=str(root / 'index.json'), readme=str(readme),
                 cases=str(public / 'failures'), nonpass_count=len(entries), complete=complete,
+                waveform_unavailable=sum(entry['waveform_status'] == 'unavailable' for entry in entries),
                 execution_complete=execution_complete,
                 ci_cases_complete=ci_cases_complete, ci_delivery_complete=drained and ci_cases_complete)
 
@@ -3450,7 +3486,7 @@ def runtime_config(settings, root, commit, arguments):
     config['replay'].update(enabled=arguments.trace, profiles={backend: profile},
                             mode='window' if backend == 'gsim' else 'auto',
                             max_cases=min(arguments.num or 1000, 1000),
-                            total_timeout_seconds=None, max_total_wave_mib=1280)
+                            total_timeout_seconds=None, max_total_wave_mib=None)
     return regression.validate(config)
 
 
@@ -4112,7 +4148,7 @@ class LiveDiagnosis:
         self.replay_config = replay_runtime(self.config, profile, self.limits)
         self.capacity = regression.worker_count(self.limits['max_cases'], self.limits.get('slots', 0))
         self.case_bytes = self.limits['max_case_disk_mib'] * 1024 ** 2
-        self.remaining = self.limits['max_total_wave_mib'] * 1024 ** 2
+        self.remaining = waveform_budget(self.limits)
         self.entries = {entry['id']: entry for entry in queue.entries}
         self.names = set()
         self.collisions = set()
@@ -4142,7 +4178,7 @@ class LiveDiagnosis:
         self.saved = {}
         self.used_bytes = 0
         self.work = Path(tempfile.mkdtemp(prefix='sting-replay-', dir=disk.root))
-        self.analyze = None
+        self.analyze = regression.case_analyzer(self.state, self.config, (), live=True)
         self.writer = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=1))
         self.ai = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=self.ai_slots))
         self.replays = stack.enter_context(concurrent.futures.ThreadPoolExecutor(max_workers=self.capacity))
@@ -4177,7 +4213,7 @@ class LiveDiagnosis:
 
     def submit_without_wave(self, record, path, reason):
         # Match the final collector's evidence so a completed diagnosis is reusable.
-        print(f'[实时诊断] {record["path"]} 无可用波形额度，保留日志。', flush=True)
+        print(f'[实时诊断] {record["path"]} 无可用波形额度，先分析日志。', flush=True)
         self.submit_ai(record, path, exhausted_replay(record, self.profile, reason))
 
     def prioritize_replay(self):
@@ -4186,13 +4222,7 @@ class LiveDiagnosis:
         return bool(self.waiting and self.remaining > 0 and len(self.replaying) < self.capacity)
 
     def submit_ai(self, record, path, evidence):
-        group = regression.case_group(record, path, evidence, self.config)
-        if group.get('ai_skip_reason'):
-            print(f'[AI] {record["path"]} 跳过分析，直接归档。', flush=True)
-            self.writing.add(self.writer.submit(self.publish, record, path, group, {}))
-            return
-        if self.analyze is None:
-            self.analyze = regression.case_analyzer(self.state, self.config, (), live=True)
+        group = regression.case_group(record, path, evidence, record.get('no_diff'))
         future = self.ai.submit(self.analyze, group, record['path'])
         self.analyzing[future] = (record, path, group)
 
@@ -4235,8 +4265,7 @@ class LiveDiagnosis:
             return
         self.blocked_since = None
         slots = snapshot['slots']
-        allowance = min(self.limits['max_wave_mib'] * self.limits['max_attempts'] * 1024 ** 2,
-                        self.remaining // len(slots))
+        allowance = waveform_allowance(self.limits, self.remaining, len(slots))
         if not allowance:
             return
         for slot in slots:
@@ -4261,7 +4290,7 @@ class LiveDiagnosis:
         self.blocked_since = None
         while self.waiting and not regression.STOP.is_set():
             record, path = self.waiting.pop(next(iter(self.waiting)))
-            print(f'[实时诊断] {record["path"]} 重放资源不足，汇总时补采波形。', flush=True)
+            print(f'[实时诊断] {record["path"]} 重放资源不足，先分析日志和源码，汇总时补采波形。', flush=True)
             evidence = exhausted_replay(record, self.profile, 'replay resources unavailable during testing')
             self.submit_ai(record, path, evidence)
 
@@ -4278,11 +4307,11 @@ class LiveDiagnosis:
         try:
             outcome = future.result()
         except ERRORS as error:
-            print(f'[实时诊断] {record["path"]} 重放异常，保留已归档证据。{error}', flush=True)
+            print(f'[实时诊断] {record["path"]} 重放异常，先分析已归档证据。{error}', flush=True)
             self.submit_ai(record, path, exhausted_replay(record, self.profile, 'live replay failed'))
             return
         saved = checkpoint_case(case, self.checkpoints, outcome)
-        status = '未采到波形'
+        status = '原测超时，重放通过' if saved['status'] == 'replay_passed' else '未采到波形'
         if saved['status'] == 'captured':
             wave = saved['waveform']
             target = Path(wave['path'])
@@ -4293,7 +4322,7 @@ class LiveDiagnosis:
             status = '波形已保存'
         self.saved[record['id']] = saved
         regression.write_json(self.index, dict(cases=self.saved, live_wave_bytes=self.used_bytes))
-        print(f'[重放结果] {record["path"]} {status}。', flush=True)
+        print(f'[重放结果] {record["path"]} {status}，进入 AI 队列。', flush=True)
         self.submit_ai(record, path, saved)
 
     def publish(self, record, path, group, item):
@@ -4480,7 +4509,8 @@ CI_REASONS = {
     'sync': '疑似缺少地址翻译同步', 'resource': '运行资源或依赖异常',
     **{'pte_' + bit: f'清除当前代码页 PTE 的 {bit} 位后疑似缺少翻译同步' for bit in 'VRWXUAD'},
 }
-CI_AI_ERRORS = {'invalid_ai_output': 'AI 输出格式异常', 'request_failed': 'AI 接口响应异常'}
+CI_AI_ERRORS = {'invalid_ai_output': 'AI 输出格式异常', 'request_failed': 'AI 接口响应异常',
+                'evidence_incomplete': 'AI 必要取证未完成'}
 
 
 def ci_hint(text):
@@ -4509,6 +4539,9 @@ def ci_case_detail(path, facts):
     ai_status = facts.get('adapter_status')
     generated = facts.get('ai_generated', ai_status == 'pending_human_review')
     ai_failed = bool(facts.get('adapter_error')) or ai_status in CI_AI_ERRORS
+    ai_error = CI_AI_ERRORS.get(ai_status, 'AI 分析失败') if ai_failed else None
+    if ai_status == 'request_failed':
+        ai_error = http_failure_label(facts.get('request_failure') or {}) or ai_error
     ai_ok = generated is True and facts.get('analysis_scope') == 'case' and not ai_failed
     category, reason = 'unknown', ''
     if ai_ok:
@@ -4526,8 +4559,9 @@ def ci_case_detail(path, facts):
     return dict(category=category if category in CI_CATEGORIES else 'unknown', reason=CI_REASONS.get(reason),
                 differences=facts.get('differences'), no_diff=facts.get('no_diff'),
                 diff_enabled=facts.get('diff_enabled', True),
-                ai_error=CI_AI_ERRORS.get(ai_status, 'AI 分析失败') if ai_failed else None,
-                wave='✅' if wave == 'captured' else '❌' if wave == 'unavailable' else '➖',
+                ai_error=ai_error,
+                wave='重放通过' if wave == 'replay_passed' else
+                     '✅' if wave == 'captured' else '❌' if wave == 'unavailable' else '➖',
                 ai='❌' if ai_failed else '✅' if ai_ok else '➖',
                 confirmed=facts.get('classification_confirmed') is True,
                 build='✅' if compiled else '❌' if build or status == 'build_failed' else '➖',
@@ -4603,12 +4637,11 @@ def ci_tables(directory, records, total, passed, failed):
     rows = []
     for key, record in cases.items():
         item = details.get(key, {})
-        check = checks.get(key)
-        if check != 'failed':
-            # Ignore stale analysis and repairs from reports produced under the old policy.
-            item = {'wave': item.get('wave', '➖')}
         category = item.get('category', 'unknown')
-        reason = '' if check == 'pass' else item.get('reason') or ci_symptom(record, item)
+        reason = item.get('reason') or ci_symptom(record, item)
+        if item.get('wave') == '重放通过':
+            reason = '原测超时，重放未复现'
+            stages['replay_passed'] += 1
         if record['status'] in ('infrastructure_error', 'memory_limit', 'disk_limit', 'log_limit'):
             category, reason = 'environment', CI_REASONS['resource']
         if item.get('ai_error'):
@@ -4617,23 +4650,24 @@ def ci_tables(directory, records, total, passed, failed):
         suffix = hashlib.sha256(key.encode()).hexdigest()[:10]
         case_id = name[1] if name else 'case-' + suffix
         names[case_id] += 1
+        check = checks.get(key)
         states = ['✅' if check == 'pass' else '❌' if check == 'failed' else '➖']
         for stage in ('wave', 'ai', 'build', 'test'):
             state = item.get(stage, '➖')
             stages[stage] += state == '✅'
             states.append(state)
         label = CI_CATEGORIES[category]
-        if check == 'pass':
+        if check == 'pass' and not item.get('confirmed'):
             label = CI_CATEGORIES['sting']
         elif not item.get('confirmed') and category in ('rtl', 'nemu'):
             label = '疑似 ' + label
         rows.append((case_id, suffix, label, reason, *states))
 
-    # Wave collection covers all non-PASS cases. AI and repair only cover failed self-checks.
+    # A timeout that passes replay has no failure waveform. Keep it in the AI and original counts.
     outcomes = Counter(checks.values())
     counts = [total, passed, outcomes['pass'], outcomes['failed'], failed - len(checks)]
     for stage in ('wave', 'ai', 'test'):
-        eligible = failed if stage == 'wave' else outcomes['failed']
+        eligible = failed - stages['replay_passed'] if stage == 'wave' else failed
         counts.append(f'{stages[stage]}/{eligible}' if eligible else '➖')
 
     def line(cells):
@@ -4658,8 +4692,10 @@ def ci_tables(directory, records, total, passed, failed):
         lines.append(entry)
     if len(rows) < failed:
         lines.append(f'\n有 {failed - len(rows)} 个失败用例缺少逐例记录。\n')
+    if stages['replay_passed']:
+        lines.append(f'\n原测超时后重放通过 {stages["replay_passed"]} 例，保留原测结果，不计入波形采集分母。\n')
     lines.append('\n✅ 成功　❌ 失败　➖ 未执行或无记录\n')
-    ai_failed = sum(item['ai'] == '❌' and checks.get(key) == 'failed' for key, item in details.items())
+    ai_failed = sum(item['ai'] == '❌' for item in details.values())
     return ''.join(lines), ai_failed
 
 

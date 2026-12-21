@@ -4,14 +4,17 @@ from collections import OrderedDict
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 import fcntl
 import fnmatch
 import hashlib
 import http.client
 import itertools
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import selectors
 import shutil
@@ -2470,22 +2473,68 @@ def request_completion(settings, payload, secret):
     return json.loads(data)
 
 
+def limit_reason(body):
+    # Only store a fixed category. Provider messages can echo prompts or credentials.
+    if not isinstance(body, dict):
+        return 'unknown_429'
+    error = body.get('error', body)
+    if isinstance(error, str):
+        error = dict(message=error)
+    if not isinstance(error, dict):
+        return 'unknown_429'
+    codes = {v.lower() for v in (error.get('code'), error.get('type')) if isinstance(v, str)}
+    message = error.get('message')
+    message = message.lower() if isinstance(message, str) else ''
+    if codes & {'insufficient_quota', 'quota_exhausted', 'insufficient_balance', 'billing_hard_limit_reached'} or re.search(
+            r'insufficient (?:balance|credits|quota)|exceeded your current quota|billing hard limit|余额不足|额度已用尽', message):
+        return 'quota_exhausted'
+    if codes & {'concurrency_limit_exceeded', 'too_many_concurrent_requests'} or re.search(
+            r'concurren(?:t requests|cy limit)|并发', message):
+        return 'concurrency_limit'
+    if codes & {'rate_limit_exceeded', 'rate_limit_error', 'tokens', 'requests'} or re.search(
+            r'rate limit|(?:requests|tokens) per (?:second|minute)|\b(?:tpm|rpm)\b|限流|请求频率', message):
+        return 'rate_limited'
+    return 'unknown_429'
+
+
+def retry_after_seconds(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if re.fullmatch(r'[0-9]{1,12}', value):
+        return int(value)
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is not None:
+            return max(0, math.ceil(when.timestamp() - time.time()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    return None
+
+
 def request_error(error):
     details = dict(kind='unexpected_error', exception=type(error).__name__, retryable=False)
     if isinstance(error, urllib.error.HTTPError):
         details.update(kind='http_error', http_status=error.code,
                        retryable=error.code in [408, 425, 429] or 500 <= error.code <= 599)
-        if error.code == 404:
+        if error.code in (404, 429):
             try:
                 body = json.loads(error.read(4096))
+            except (OSError, ValueError, RecursionError, http.client.HTTPException):
+                body = None
+            if error.code == 429:
+                details['reason'] = limit_reason(body)
+                details['retryable'] = details['reason'] != 'quota_exhausted'
+            else:
                 reason = body.get('error') if isinstance(body, dict) else None
                 if isinstance(reason, dict) and 'model_not_found' in (reason.get('type'), reason.get('code')):
                     details['kind'] = 'model_not_found'
-            except (OSError, ValueError, RecursionError):
-                pass
-        delay = error.headers.get('Retry-After', '') if error.headers else ''
-        if isinstance(delay, str) and delay.isdigit():
-            details['retry_after_seconds'] = min(int(delay), 30)
+        delay = retry_after_seconds(error.headers.get('Retry-After')) if error.headers else None
+        if delay is not None:
+            details['retry_after_seconds'] = delay if error.code == 429 else min(delay, 30)
+            if error.code == 429 and delay > 300 and details['retryable']:
+                # Do not retry earlier than the provider allows or occupy a slot indefinitely.
+                details.update(retryable=False, retry_deferred=True)
     elif isinstance(error, TimeoutError):
         details.update(kind='timeout', retryable=True)
     elif isinstance(error, urllib.error.URLError):
@@ -3189,8 +3238,10 @@ def diagnose(payload, settings, state_dir, references=()):
                     reason = re.sub(r'https?://\S+', '[URL]', str(error))
                     details['reason'] = redact(reason, secret).replace('\n', ' ')[:240]
                 if network_retries < settings['retries'] and details['retryable']:
-                    details['retry_delay_seconds'] = max(min(5 * 2 ** network_retries, 30),
-                                                         details.get('retry_after_seconds', 0))
+                    delay = details.get('retry_after_seconds', 0)
+                    if details.get('http_status') == 429 and not delay:
+                        delay = 30 * 2 ** network_retries + random.randint(0, 5)
+                    details['retry_delay_seconds'] = max(min(5 * 2 ** network_retries, 30), delay)
                 record_request(dict(turn=turn, attempt=attempt,
                     elapsed_seconds=round(time.monotonic() - started, 3),
                     timeout_seconds=request_settings['request_timeout_seconds'],

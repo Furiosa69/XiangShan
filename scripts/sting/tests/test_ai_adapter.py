@@ -518,6 +518,46 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(result['request_trace'][0]['http_status'], 429)
         self.assertEqual(result['request_trace'][0]['retry_delay_seconds'], 7)
 
+    def test_quota_exhaustion_stops_retry_without_echoing_provider_body(self):
+        raw = dict(error=dict(code='insufficient_quota', message='private-account unit-test-secret'))
+        self.request.side_effect = ai_adapter.urllib.error.HTTPError(
+            'http://provider', 429, 'limited', {}, io.BytesIO(json.dumps(raw).encode()))
+        with self.assertRaisesRegex(ai_adapter.EvidenceRequestError, 'quota_exhausted') as raised:
+            self.diagnose()
+        saved = Path(raised.exception.metadata['evidence_cache']).read_text()
+        self.assertEqual(self.request.call_count, 1)
+        ai_adapter.time.sleep.assert_not_called()
+        self.assertFalse(json.loads(saved)['request_trace'][0]['retryable'])
+        self.assertNotIn('private-account', saved)
+        self.assertNotIn('unit-test-secret', saved)
+
+    def test_429_categorizes_limits_and_spaces_out_retries(self):
+        def limited(message):
+            body = json.dumps(dict(error=dict(message=message))).encode()
+            return ai_adapter.urllib.error.HTTPError('http://provider', 429, 'busy', {}, io.BytesIO(body))
+
+        self.request.side_effect = [limited('Too many concurrent requests for private-account'),
+                                    limited('Tokens per minute exceeded'), self.response]
+        with patch.object(ai_adapter.random, 'randint', side_effect=[2, 4]):
+            result = self.diagnose()
+        self.assertEqual([c.args[0] for c in ai_adapter.time.sleep.call_args_list], [32, 64])
+        self.assertEqual([r.get('reason') for r in result['request_trace']],
+                         ['concurrency_limit', 'rate_limited', None])
+        self.assertNotIn('private-account', str(result['request_trace']))
+
+    def test_retry_after_date_and_excessive_delays(self):
+        with patch.object(ai_adapter.time, 'time', return_value=0):
+            delay = ai_adapter.retry_after_seconds('Thu, 01 Jan 1970 00:01:30 GMT')
+            self.assertEqual(delay, 90)
+        self.assertIsNone(ai_adapter.retry_after_seconds('malformed'))
+        self.request.side_effect = ai_adapter.urllib.error.HTTPError(
+            'http://provider', 429, 'limited', {'Retry-After': '3600'}, io.BytesIO(b'not JSON'))
+        with self.assertRaisesRegex(ai_adapter.EvidenceRequestError, 'unknown_429') as raised:
+            self.diagnose()
+        saved = json.loads(Path(raised.exception.metadata['evidence_cache']).read_text())
+        self.assertTrue(saved['request_trace'][0]['retry_deferred'])
+        ai_adapter.time.sleep.assert_not_called()
+
     def test_old_case_deadline_does_not_stop_network_retry_or_analysis(self):
         clock = [0]
         self.settings.update(timeout_seconds=1, request_timeout_seconds=1)
